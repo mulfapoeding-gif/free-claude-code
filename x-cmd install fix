@@ -1,0 +1,32 @@
+How to Fix It
+Method 1: Bypass x-cmd's shim by adding standard Node.js to your session PATH (Recommended)
+If you have a standard Windows installation of Node.js (e.g., via winget, the official .msi installer, nvm-windows, or fnm), put its folder ahead of .x-cmd.root in your current PowerShell session before running the installer:
+
+Find your native Node.js installation path by running:
+
+PowerShell
+where.exe npm
+Look for a path ending in npm.cmd (for example, C:\Program Files\nodejs\npm.cmd).
+
+Prepend that directory to your session's PATH and rerun the installer:
+
+PowerShell
+$env:PATH = "C:\Program Files\nodejs;$env:PATH"
+$env:FCC_INSTALL_VERSION = '6.19.58'; & ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/Alishahryar1/free-claude-code/v6.19.58/scripts/install.ps1'))) -RtkHeadroom
+(Replace C:\Program Files\nodejs with whichever folder where.exe npm showed for npm.cmd.)Verification: The installer passes step [4/19] Checking or installing Pi without throwing the CantActivateDocumentInPipeline error.
+
+Method 2: Patch the installer script in memory to call npm.cmd
+If Node.js is only installed via x-cmd (meaning C:\Users\Quartus\.x-cmd.root\...\bin\npm.cmd or npm.bat is your only copy), force the downloaded script to append .cmd / .bat when resolving npm:
+
+Check whether x-cmd uses .bat or .cmd in that folder (earlier in your log, it used node.bat):
+
+PowerShell
+Get-ChildItem "C:\Users\Quartus\.x-cmd.root\local\data\pkg\sphere\X\l\j\h\bin\npm*"
+Download the script into a variable, replace $npm.Source with the .bat (or .cmd) wrapper, and execute it:
+
+PowerShell
+$env:FCC_INSTALL_VERSION = '6.19.58'
+$script = irm 'https://raw.githubusercontent.com/Alishahryar1/free-claude-code/v6.19.58/scripts/install.ps1'
+$script = $script -replace '\$npm\.Source', '"C:\Users\Quartus\.x-cmd.root\local\data\pkg\sphere\X\l\j\h\bin\npm.bat"'
+& ([scriptblock]::Create($script)) -RtkHeadroom
+(If step 1 showed npm.cmd instead of npm.bat, change .bat to .cmd in line 3.)Verification: The script resolves npm cleanly and proceeds past step [4/19] to install Pi and the remaining coding agents.
