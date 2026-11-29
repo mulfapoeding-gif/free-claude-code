@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from free_claude_code.core.json_types import JsonValue
 from free_claude_code.core.reasoning import (
     ReasoningControl,
     ReasoningEffort,
@@ -17,10 +18,17 @@ class ReasoningEncoder(Protocol):
 
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None: ...
 
+    @property
+    def off_field(self) -> tuple[str, ...] | None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class NoReasoning:
     """Leave reasoning computation entirely to the upstream provider."""
+
+    @property
+    def off_field(self) -> None:
+        return None
 
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         return
@@ -37,6 +45,12 @@ class NamedEffortReasoning:
     budget_field: str | None = None
     use_extra_body: bool = False
 
+    @property
+    def off_field(self) -> tuple[str, ...] | None:
+        if self.disabled_value is None:
+            return None
+        return ("extra_body", self.field) if self.use_extra_body else (self.field,)
+
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         target = _extra_body(body) if self.use_extra_body else body
         if policy.control is ReasoningControl.OFF:
@@ -48,7 +62,9 @@ class NamedEffortReasoning:
             target[self.budget_field] = policy.budget_tokens
             return
 
-        effort = dict(self.efforts).get(policy.effort)
+        effort = (
+            dict(self.efforts).get(policy.effort) if policy.effort is not None else None
+        )
         if effort is not None:
             target[self.field] = effort
             return
@@ -64,6 +80,8 @@ class ReasoningObject:
     efforts: EffortValues
     supports_budget: bool = True
 
+    off_field = ("extra_body", "reasoning")
+
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         if policy.control is ReasoningControl.OFF:
             _extra_body(body)["reasoning"] = {"enabled": False}
@@ -72,7 +90,9 @@ class ReasoningObject:
         reasoning: dict[str, Any] = {}
         if policy.budget_tokens is not None and self.supports_budget:
             reasoning["max_tokens"] = policy.budget_tokens
-        elif effort := dict(self.efforts).get(policy.effort):
+        elif policy.effort is not None and (
+            effort := dict(self.efforts).get(policy.effort)
+        ):
             reasoning["effort"] = effort
         elif policy.control is ReasoningControl.ON:
             reasoning["enabled"] = True
@@ -88,6 +108,8 @@ class ThinkingObjectReasoning:
     enabled: dict[str, Any]
     disabled: dict[str, Any]
 
+    off_field = ("extra_body", "thinking")
+
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         if policy.control is ReasoningControl.OFF:
             _extra_body(body)["thinking"] = dict(self.disabled)
@@ -101,6 +123,10 @@ class ChatTemplateReasoning:
 
     field: str = "thinking"
 
+    @property
+    def off_field(self) -> tuple[str, ...]:
+        return ("extra_body", "chat_template_kwargs", self.field)
+
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         if not policy.requests_reasoning and policy.control is not ReasoningControl.OFF:
             return
@@ -111,6 +137,8 @@ class ChatTemplateReasoning:
 @dataclass(frozen=True, slots=True)
 class LlamaCppReasoning:
     """Encode llama.cpp's per-request numeric thinking budget."""
+
+    off_field = ("extra_body", "thinking_budget_tokens")
 
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         if policy.control is ReasoningControl.OFF:
@@ -123,19 +151,23 @@ class LlamaCppReasoning:
 class SplitReasoningOutput:
     """Request separate reasoning output where compute is not controllable."""
 
+    @property
+    def off_field(self) -> None:
+        return None
+
     def encode(self, body: dict[str, Any], policy: ReasoningPolicy) -> None:
         _extra_body(body)["reasoning_split"] = True
 
 
 def _extra_body(body: dict[str, Any]) -> dict[str, Any]:
-    value = body.setdefault("extra_body", {})
+    value: JsonValue = body.setdefault("extra_body", {})
     if not isinstance(value, dict):
         raise TypeError("OpenAI extra_body must be an object.")
     return value
 
 
 def _nested_dict(container: dict[str, Any], key: str) -> dict[str, Any]:
-    value = container.setdefault(key, {})
+    value: JsonValue = container.setdefault(key, {})
     if not isinstance(value, dict):
         raise TypeError(f"{key} must be an object.")
     return value

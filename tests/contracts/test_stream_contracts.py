@@ -8,7 +8,6 @@ from collections.abc import Iterable
 from free_claude_code.core.anthropic import (
     AnthropicStreamLedger,
     ContentType,
-    HeuristicToolParser,
     ThinkTagParser,
 )
 from free_claude_code.core.anthropic.stream_contracts import (
@@ -19,6 +18,7 @@ from free_claude_code.core.anthropic.stream_contracts import (
     thinking_content,
 )
 from free_claude_code.core.anthropic.streaming import format_sse_event
+from free_claude_code.core.anthropic.thinking import ContentChunk
 
 
 def test_interleaved_thinking_text_blocks_are_valid() -> None:
@@ -116,21 +116,6 @@ def test_enable_thinking_false_suppresses_reasoning_only() -> None:
     assert text_content(events) == "hello  world"
 
 
-def test_task_tool_arguments_force_foreground_execution() -> None:
-    parser = HeuristicToolParser()
-    filtered, detected = parser.feed(
-        "● <function=Task><parameter=description>Inspect</parameter>"
-        "<parameter=run_in_background>true</parameter> trailing"
-    )
-    detected.extend(parser.flush())
-    assert "trailing" in filtered
-    task = detected[0]
-    assert task["name"] == "Task"
-    if isinstance(task.get("input"), dict):
-        task["input"]["run_in_background"] = False
-    assert task["input"]["run_in_background"] is False
-
-
 def _interleaved_thinking_text_events(
     parts: tuple[str, str, str, str],
 ) -> Iterable[str]:
@@ -175,7 +160,7 @@ def _events_from_text_chunks(
 
 def _emit_parser_parts(
     builder: AnthropicStreamLedger,
-    parts: Iterable,
+    parts: Iterable[ContentChunk],
     enable_thinking: bool,
 ) -> list[str]:
     out: list[str] = []

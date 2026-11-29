@@ -2,7 +2,9 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from free_claude_code.core.json_types import JsonObject, JsonValue
 
 
 class _AnthropicBlockBase(BaseModel):
@@ -64,13 +66,13 @@ class ContentBlockServerToolUse(_AnthropicBlockBase):
 class ContentBlockWebSearchToolResult(_AnthropicBlockBase):
     type: Literal["web_search_tool_result"]
     tool_use_id: str
-    content: Any
+    content: JsonValue
 
 
 class ContentBlockWebFetchToolResult(_AnthropicBlockBase):
     type: Literal["web_fetch_tool_result"]
     tool_use_id: str
-    content: Any
+    content: JsonValue
 
 
 class SystemContent(_AnthropicBlockBase):
@@ -78,23 +80,23 @@ class SystemContent(_AnthropicBlockBase):
     text: str
 
 
+MessageContentBlock = (
+    ContentBlockText
+    | ContentBlockImage
+    | ContentBlockDocument
+    | ContentBlockToolUse
+    | ContentBlockToolResult
+    | ContentBlockThinking
+    | ContentBlockRedactedThinking
+    | ContentBlockServerToolUse
+    | ContentBlockWebSearchToolResult
+    | ContentBlockWebFetchToolResult
+)
+
+
 class Message(BaseModel):
-    role: Literal["user", "assistant", "system"]
-    content: (
-        str
-        | list[
-            ContentBlockText
-            | ContentBlockImage
-            | ContentBlockDocument
-            | ContentBlockToolUse
-            | ContentBlockToolResult
-            | ContentBlockThinking
-            | ContentBlockRedactedThinking
-            | ContentBlockServerToolUse
-            | ContentBlockWebSearchToolResult
-            | ContentBlockWebFetchToolResult
-        ]
-    )
+    role: Literal["user", "assistant"]
+    content: str | list[MessageContentBlock]
     reasoning_content: str | None = None
 
 
@@ -106,9 +108,12 @@ class Tool(_AnthropicBlockBase):
 
 
 class ThinkingConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     enabled: bool | None = True
     type: str | None = None
     budget_tokens: int | None = None
+    display: Literal["summarized", "omitted", "updates"] | None = None
 
 
 class MessagesRequest(BaseModel):
@@ -127,13 +132,20 @@ class MessagesRequest(BaseModel):
     top_k: int | None = None
     metadata: dict[str, Any] | None = None
     tools: list[Tool] | None = None
-    tool_choice: dict[str, Any] | None = None
+    tool_choice: JsonObject | None = None
     thinking: ThinkingConfig | None = None
     context_management: dict[str, Any] | None = None
     output_config: dict[str, Any] | None = None
     mcp_servers: list[dict[str, Any]] | None = None
     extra_body: dict[str, Any] | None = None
     betas: list[str] | None = Field(default=None, exclude=True)
+
+    @field_validator("max_tokens", mode="before")
+    @classmethod
+    def _reject_boolean_output_limit(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("max_tokens must not be a boolean")
+        return value
 
 
 class TokenCountRequest(BaseModel):
@@ -146,7 +158,7 @@ class TokenCountRequest(BaseModel):
     system: str | list[SystemContent] | None = None
     tools: list[Tool] | None = None
     thinking: ThinkingConfig | None = None
-    tool_choice: dict[str, Any] | None = None
+    tool_choice: JsonObject | None = None
     context_management: dict[str, Any] | None = None
     output_config: dict[str, Any] | None = None
     mcp_servers: list[dict[str, Any]] | None = None
@@ -155,6 +167,26 @@ class TokenCountRequest(BaseModel):
 
 class TokenCountResponse(BaseModel):
     input_tokens: int
+
+
+class NativeTokenCountMessage(BaseModel):
+    """The outer message shape needed by local estimation, with opaque blocks."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    role: str
+    content: str | list[dict[str, Any]]
+
+
+class NativeTokenCountRequest(BaseModel):
+    """Count native inputs without applying compatibility protocol validation."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    model: str = Field(min_length=1)
+    messages: list[NativeTokenCountMessage]
+    system: str | list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
 
 
 class Usage(BaseModel):

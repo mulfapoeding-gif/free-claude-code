@@ -1,14 +1,13 @@
 """Claude Messages API product flow."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, replace
+import sys
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import replace
 
 from fastapi.responses import JSONResponse, Response
-from loguru import logger
 
 from free_claude_code.api.detection import detect_safety_classifier_stop_sequence
-from free_claude_code.api.optimization_handlers import try_optimizations
 from free_claude_code.api.request_errors import (
     http_status_for_unexpected_api_exception,
     log_unexpected_api_exception,
@@ -23,19 +22,20 @@ from free_claude_code.api.response_streams import (
     terminal_execution_error_response,
     trace_terminal_execution_error,
 )
-from free_claude_code.api.web_tools.egress import (
-    WebFetchEgressPolicy,
-    web_fetch_allowed_scheme_set,
-)
-from free_claude_code.api.web_tools.request import (
-    is_web_server_tool_request,
-    unsupported_server_tool_error,
-)
-from free_claude_code.api.web_tools.streaming import stream_web_server_tool_response
-from free_claude_code.application.errors import ApplicationError, InvalidRequestError
+from free_claude_code.application.errors import ApplicationError
 from free_claude_code.application.execution import ProviderExecutor, TokenCounter
-from free_claude_code.application.ports import ProviderResolver
-from free_claude_code.application.routing import ModelRouter, RoutedMessagesRequest
+from free_claude_code.application.ports import ModelInfoLookup, ProviderResolver
+from free_claude_code.application.response_collection import (
+    collect_response,
+    collected_frames,
+)
+from free_claude_code.application.routing import (
+    ModelRouter,
+    RoutedMessagesRequest,
+    RoutedNativeMessagesRequest,
+)
+from free_claude_code.application.web_tools.ports import WebToolsPort
+from free_claude_code.application.web_tools.service import WebToolService
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.anthropic import (
     MessagesRequest,
@@ -49,21 +49,11 @@ from free_claude_code.core.anthropic import (
 from free_claude_code.core.diagnostics import safe_exception_message
 from free_claude_code.core.failures import ExecutionFailure, find_execution_failure
 from free_claude_code.core.reasoning import ReasoningControl, ReasoningPolicy
-from free_claude_code.core.trace import trace_event
+from free_claude_code.core.request_outcomes import record_request_route
+from free_claude_code.core.stream_output import StreamOutput
+from free_claude_code.core.trace import close_stream_input, trace_event
 
-
-@dataclass(frozen=True)
-class _MessagesStreamResult:
-    body: AsyncIterator[str]
-
-
-@dataclass(frozen=True)
-class _MessagesCompleteResult:
-    response: object
-
-
-_MessagesResult = _MessagesStreamResult | _MessagesCompleteResult
-MessageIntercept = Callable[[RoutedMessagesRequest], _MessagesResult | None]
+from .classifier_response import classifier_response
 
 
 class MessagesHandler:
@@ -74,25 +64,57 @@ class MessagesHandler:
         settings: Settings,
         provider_resolver: ProviderResolver,
         *,
+        web_tools: WebToolsPort,
         model_router: ModelRouter | None = None,
         token_counter: TokenCounter = get_token_count,
         provider_executor: ProviderExecutor | None = None,
         generation_id: int | None = None,
+        request_headers: Mapping[str, str] | None = None,
+        model_info_lookup: ModelInfoLookup | None = None,
     ) -> None:
         self._settings = settings
         self._model_router = model_router or ModelRouter(settings)
-        self._token_counter = token_counter
         self._provider_executor = provider_executor or ProviderExecutor(
             provider_resolver,
-            progress_timeout_seconds=settings.provider_progress_timeout,
             token_counter=token_counter,
             generation_id=generation_id,
             log_raw_payloads=settings.log_raw_api_payloads,
+            request_headers=request_headers,
+            model_info_lookup=model_info_lookup,
         )
-        self._message_intercepts: tuple[MessageIntercept, ...] = (
-            self._intercept_web_server_tool,
-            self._intercept_local_optimization,
+        self._web_tools = WebToolService(
+            settings=settings,
+            client=web_tools,
+            executor=self._provider_executor,
+            token_counter=token_counter,
         )
+
+    async def create_native(
+        self, routed: RoutedNativeMessagesRequest, *, request_id: str
+    ) -> object:
+        body = self._provider_executor.stream_native_messages(
+            routed, request_id=request_id
+        )
+        if routed.request.stream:
+            return await anthropic_sse_streaming_response(
+                body,
+                pre_start_error_response=lambda exc: self._pre_start_error_response(
+                    exc, request_id=request_id
+                ),
+                request_id=request_id,
+            )
+        try:
+            chunks = await collect_response(body, protocol="messages", native_json=True)
+            return Response(content="".join(chunks), media_type="application/json")
+        except (Exception, BaseExceptionGroup) as error:
+            return self._pre_start_error_response(error, request_id=request_id)
+        finally:
+            await close_stream_input(
+                body,
+                owner="native_messages_json",
+                source="api",
+                preserved_error=sys.exception(),
+            )
 
     async def create(
         self, request_data: MessagesRequest, *, request_id: str | None = None
@@ -103,24 +125,22 @@ class MessagesHandler:
             require_non_empty_messages(request_data.messages)
             routed = self._model_router.resolve_messages_request(request_data)
             routed = self._apply_message_routing_policies(routed)
-            self._reject_unsupported_server_tools(routed)
-
-            result = self._run_message_intercepts(routed)
-            if result is None:
-                logger.debug("No optimization matched, routing to provider")
-                result = _MessagesStreamResult(
-                    self._provider_executor.stream(
-                        routed,
-                        wire_api="messages",
-                        raw_log_label="FULL_PAYLOAD",
-                        raw_log_payload=routed.request.model_dump(),
-                        request_id=request_id,
-                    )
+            record_request_route(
+                routed.resolved.primary.provider_id,
+                routed.resolved.primary.provider_model,
+            )
+            body = self._web_tools.try_stream_messages(routed, request_id=request_id)
+            if body is None:
+                body = self._provider_executor.stream_messages(
+                    routed,
+                    raw_log_payload=routed.request.model_dump,
+                    request_id=request_id,
                 )
             return await self._to_public_response(
-                result,
+                body,
                 stream=request_data.stream,
                 request_id=request_id,
+                hide_reasoning=routed.reasoning.control is ReasoningControl.PREFER_OFF,
             )
         except ApplicationError:
             raise
@@ -136,19 +156,21 @@ class MessagesHandler:
 
     async def _to_public_response(
         self,
-        result: _MessagesResult,
+        body: AsyncIterator[StreamOutput],
         *,
         stream: bool,
         request_id: str,
+        hide_reasoning: bool = False,
     ) -> object:
-        if isinstance(result, _MessagesCompleteResult):
-            return result.response
         if not stream:
             # Non-streaming clients (e.g. Claude Code utility calls) need a
             # complete JSON Message; the internal pipeline is always SSE, so
             # serving that raw here breaks the client SDK's response parse.
             try:
-                message, error = await aggregate_anthropic_sse_to_message(result.body)
+                frames = collected_frames(body, protocol="messages")
+                message, error, _complete = await aggregate_anthropic_sse_to_message(
+                    classifier_response(frames) if hide_reasoning else frames
+                )
             except GeneratorExit:
                 raise
             except asyncio.CancelledError:
@@ -193,11 +215,12 @@ class MessagesHandler:
                 )
             return JSONResponse(content=message)
         return await anthropic_sse_streaming_response(
-            result.body,
+            body,
             pre_start_error_response=lambda exc: self._pre_start_error_response(
                 exc, request_id=request_id
             ),
             request_id=request_id,
+            hide_reasoning=hide_reasoning,
         )
 
     def _pre_start_error_response(
@@ -269,14 +292,6 @@ class MessagesHandler:
             ),
         )
 
-    def _reject_unsupported_server_tools(self, routed: RoutedMessagesRequest) -> None:
-        tool_err = unsupported_server_tool_error(
-            routed.request,
-            web_tools_enabled=self._settings.enable_web_server_tools,
-        )
-        if tool_err is not None:
-            raise InvalidRequestError(tool_err)
-
     def _apply_message_routing_policies(
         self, routed: RoutedMessagesRequest
     ) -> RoutedMessagesRequest:
@@ -286,7 +301,7 @@ class MessagesHandler:
         if classifier_stop_sequence is None:
             return routed
 
-        reasoning_changed = routed.reasoning.control is not ReasoningControl.OFF
+        reasoning_changed = routed.reasoning.control is not ReasoningControl.PREFER_OFF
         stop_sequences = routed.request.stop_sequences
         remaining_stop_sequences = (
             [
@@ -319,69 +334,9 @@ class MessagesHandler:
             routed,
             request=request,
             reasoning=(
-                ReasoningPolicy.off() if reasoning_changed else routed.reasoning
+                ReasoningPolicy.prefer_off() if reasoning_changed else routed.reasoning
             ),
         )
-
-    def _run_message_intercepts(
-        self, routed: RoutedMessagesRequest
-    ) -> _MessagesResult | None:
-        for intercept in self._message_intercepts:
-            result = intercept(routed)
-            if result is not None:
-                return result
-        return None
-
-    def _intercept_web_server_tool(
-        self, routed: RoutedMessagesRequest
-    ) -> _MessagesResult | None:
-        if not self._settings.enable_web_server_tools:
-            return None
-        if not is_web_server_tool_request(routed.request):
-            return None
-
-        input_tokens = self._token_counter(
-            routed.request.messages, routed.request.system, routed.request.tools
-        )
-        trace_event(
-            stage="routing",
-            event="free_claude_code.api.optimization.web_server_tool",
-            source="api",
-            model=routed.resolved.original_model,
-        )
-        egress = WebFetchEgressPolicy(
-            allow_private_network_targets=self._settings.web_fetch_allow_private_networks,
-            allowed_schemes=web_fetch_allowed_scheme_set(
-                self._settings.web_fetch_allowed_schemes
-            ),
-        )
-        return _MessagesStreamResult(
-            stream_web_server_tool_response(
-                routed.request,
-                input_tokens=input_tokens,
-                web_fetch_egress=egress,
-                response_model=routed.resolved.original_model,
-                verbose_client_errors=self._settings.log_api_error_tracebacks,
-            ),
-        )
-
-    def _intercept_local_optimization(
-        self, routed: RoutedMessagesRequest
-    ) -> _MessagesResult | None:
-        optimized = try_optimizations(
-            routed.request,
-            self._settings,
-            response_model=routed.resolved.original_model,
-        )
-        if optimized is None:
-            return None
-        trace_event(
-            stage="routing",
-            event="free_claude_code.api.optimization.short_circuit",
-            source="api",
-            model=routed.resolved.original_model,
-        )
-        return _MessagesCompleteResult(optimized)
 
 
 def _stream_error_fields(error: dict[str, object]) -> tuple[str, str]:

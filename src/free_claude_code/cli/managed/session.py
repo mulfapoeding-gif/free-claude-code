@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 from collections.abc import AsyncGenerator
 
 from loguru import logger
@@ -11,6 +12,7 @@ from free_claude_code.cli.process_registry import (
     register_pid,
     unregister_pid,
 )
+from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.trace import trace_event
 
 from .claude import (
@@ -94,7 +96,7 @@ class ManagedClaudeSession:
 
     async def start_task(
         self, prompt: str, session_id: str | None = None, fork_session: bool = False
-    ) -> AsyncGenerator[dict]:
+    ) -> AsyncGenerator[JsonObject]:
         """
         Start a new task or continue an existing session.
 
@@ -136,6 +138,9 @@ class ManagedClaudeSession:
                         stderr=asyncio.subprocess.PIPE,
                         cwd=invocation.cwd,
                         env=invocation.env,
+                        creationflags=subprocess.CREATE_NO_WINDOW
+                        if os.name == "nt"
+                        else 0,
                     )
                     self.process = process
                     if process.pid:
@@ -246,7 +251,7 @@ class ManagedClaudeSession:
 
     async def _handle_line_gen(
         self, line_str: str, parse_state: ManagedClaudeParseState
-    ) -> AsyncGenerator[dict]:
+    ) -> AsyncGenerator[JsonObject]:
         """Process a single line and yield events."""
         for event in parse_managed_claude_stdout_line(line_str, parse_state):
             if isinstance(event, dict) and event.get("type") == "session_info":

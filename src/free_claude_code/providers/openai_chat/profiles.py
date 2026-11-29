@@ -9,8 +9,15 @@ from free_claude_code.application.errors import InvalidRequestError
 from free_claude_code.config.constants import ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
 from free_claude_code.core.anthropic import ReasoningReplayMode
 from free_claude_code.core.anthropic.models import MessagesRequest
+from free_claude_code.core.json_types import wire_field
+from free_claude_code.core.model_capabilities import ModelInputModality
 from free_claude_code.core.reasoning import ReasoningEffort, ReasoningPolicy
-from free_claude_code.providers.model_listing import RequiredPathValues
+from free_claude_code.providers.model_listing import (
+    InputModalityBooleanPaths,
+    ModelTokenLimitResolver,
+    RequiredPathValues,
+    live_provider_context_window_consensus,
+)
 
 from .base_url import openai_v1_base_url
 from .extra_body import (
@@ -27,7 +34,6 @@ from .reasoning import (
     ReasoningObject,
     ThinkingObjectReasoning,
 )
-from .reasoning_details import apply_reasoning_details_replay
 from .request_policy import OpenAIChatPostprocessor, OpenAIChatRequestPolicy
 
 _ALL_EFFORTS = tuple((effort, effort.value) for effort in ReasoningEffort)
@@ -63,6 +69,7 @@ _KIMI_CODE_EFFORTS = (
     (ReasoningEffort.XHIGH, "max"),
     (ReasoningEffort.MAX, "max"),
 )
+_TEXT_INPUT_MODALITIES = frozenset({ModelInputModality.TEXT})
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,14 +92,23 @@ class OpenAIModelListing:
     collection_field: str | None = "data"
     id_field: str = "id"
     aliases_field: str | None = None
+    additional_model_ids: tuple[str, ...] = ()
     required_path_values: RequiredPathValues = ()
     required_null_field: str | None = None
     required_sequence_items: tuple[tuple[str, str], ...] = ()
     exclude_missing_sequence_fields: bool = False
+    optional_sequence_items: tuple[tuple[str, str], ...] = ()
     tags_field: str | None = None
     thinking_tag: str = "reasoning"
     non_thinking_tag: str | None = None
     thinking_boolean_path: tuple[str, ...] | None = None
+    input_modalities_path: tuple[str, ...] | None = None
+    thinking_sequence_path: tuple[str, ...] | None = None
+    fixed_input_modalities: frozenset[ModelInputModality] | None = None
+    input_modality_boolean_paths: InputModalityBooleanPaths = ()
+    context_window_tokens_path: tuple[str, ...] | None = None
+    max_output_tokens_path: tuple[str, ...] | None = None
+    context_window_tokens_resolver: ModelTokenLimitResolver | None = None
     pagination: OpenAIModelPagination | None = None
 
 
@@ -122,17 +138,21 @@ class OpenAIChatProfile:
     def base_url(self, configured: str) -> str:
         return openai_v1_base_url(configured) if self.normalize_base_url else configured
 
-    def reasoning_delta(self, delta: Any) -> str | None:
-        value = getattr(delta, self.reasoning_delta_field, None)
+    def reasoning_delta(self, delta: object) -> str | None:
+        return self.native_reasoning_delta(delta)[1]
+
+    def native_reasoning_delta(self, delta: object) -> tuple[str, str | None]:
+        """Return the selected value together with its actual upstream field."""
+        value = wire_field(delta, self.reasoning_delta_field)
         if isinstance(value, str) and value:
-            return value
+            return self.reasoning_delta_field, value
         fallback = self.reasoning_delta_fallback_field
         if fallback is None:
-            return value if isinstance(value, str) else None
-        fallback_value = getattr(delta, fallback, None)
+            return self.reasoning_delta_field, value if isinstance(value, str) else None
+        fallback_value = wire_field(delta, fallback)
         if isinstance(fallback_value, str):
-            return fallback_value
-        return value if isinstance(value, str) else None
+            return fallback, fallback_value
+        return self.reasoning_delta_field, value if isinstance(value, str) else None
 
     def apply_reasoning(
         self,
@@ -140,6 +160,14 @@ class OpenAIChatProfile:
         _request: MessagesRequest,
         policy: ReasoningPolicy,
     ) -> None:
+        self.apply_reasoning_to_body(body, policy)
+
+    def apply_reasoning_to_body(
+        self,
+        body: dict[str, Any],
+        policy: ReasoningPolicy,
+    ) -> None:
+        """Encode resolved reasoning policy after either client translation."""
         self.reasoning.encode(body, policy)
 
     @property
@@ -163,7 +191,7 @@ _COHERE_EXTRA_BODY_KEYS = frozenset(
 )
 
 
-def _merge_allowed_cohere_extra_body(body: dict[str, Any], extra_body: Any) -> None:
+def _merge_allowed_cohere_extra_body(body: dict[str, Any], extra_body: object) -> None:
     if extra_body in (None, {}):
         return
     if not isinstance(extra_body, Mapping):
@@ -212,9 +240,8 @@ def _zai_profile(provider_name: str) -> OpenAIChatProfile:
 
 OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
     "cline_pass": OpenAIChatProfile(
-        _policy("CLINE_PASS", ReasoningReplayMode.DISABLED),
+        _policy("CLINE_PASS", ReasoningReplayMode.REASONING),
         NO_REASONING,
-        postprocessors=(apply_reasoning_details_replay,),
         model_listing=OpenAIModelListing(
             path="/ai/cline/recommended-models",
             collection_field="clinePass",
@@ -233,6 +260,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
             path="/language-models",
             collection_field="models",
             aliases_field="aliases",
+            input_modalities_path=("input_modalities",),
         ),
     ),
     "qwencloud": OpenAIChatProfile(
@@ -261,6 +289,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
             path="/models",
             collection_field=None,
             required_path_values=((("type",), ("chat",)),),
+            context_window_tokens_path=("context_length",),
         ),
         reasoning_delta_field="reasoning",
     ),
@@ -286,6 +315,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
             required_null_field="deprecated",
             tags_field="tags",
             non_thinking_tag="non-reasoning",
+            context_window_tokens_path=("max_tokens",),
         ),
     ),
     "siliconflow": OpenAIChatProfile(
@@ -317,12 +347,14 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
             path="/models",
             query_params=(("verbose", "true"),),
             required_path_values=((("architecture", "modality"), ("text->text",)),),
+            fixed_input_modalities=_TEXT_INPUT_MODALITIES,
+            context_window_tokens_path=("context_length",),
         ),
     ),
     "chutes": OpenAIChatProfile(
         _policy(
             "CHUTES",
-            ReasoningReplayMode.DISABLED,
+            ReasoningReplayMode.REASONING_CONTENT,
             default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
         ),
         NO_REASONING,
@@ -335,6 +367,9 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
             ),
             exclude_missing_sequence_fields=True,
             tags_field="supported_features",
+            input_modalities_path=("input_modalities",),
+            context_window_tokens_path=("context_length",),
+            max_output_tokens_path=("max_output_length",),
         ),
     ),
     "featherless": OpenAIChatProfile(
@@ -359,13 +394,19 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
                 (("is_gated",), (False,)),
                 (("available_on_current_plan",), (True,)),
             ),
+            fixed_input_modalities=_TEXT_INPUT_MODALITIES,
+            input_modality_boolean_paths=(
+                (ModelInputModality.IMAGE, ("features", "image_input")),
+            ),
+            context_window_tokens_path=("context_length",),
+            max_output_tokens_path=("max_completion_tokens",),
             pagination=OpenAIModelPagination(),
         ),
     ),
     "agnes": OpenAIChatProfile(
         _policy(
             "AGNES",
-            ReasoningReplayMode.THINK_TAGS,
+            ReasoningReplayMode.REASONING_CONTENT,
             include_extra_body=True,
             extra_body_validator=validate_extra_body_does_not_override_reasoning_fields,
             default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
@@ -382,13 +423,14 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
             max_tokens_field="max_completion_tokens",
         ),
         ReasoningObject(_MINIMAL_TO_XHIGH),
-        postprocessors=(apply_reasoning_details_replay,),
         model_listing=OpenAIModelListing(
             required_sequence_items=(
                 ("input_modalities", "text"),
                 ("output_modalities", "text"),
             ),
             thinking_boolean_path=("capabilities", "reasoning"),
+            input_modalities_path=("input_modalities",),
+            context_window_tokens_path=("context_length",),
         ),
         reasoning_delta_field="reasoning",
         reasoning_delta_fallback_field="reasoning_content",
@@ -397,7 +439,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
     "wandb": OpenAIChatProfile(
         _policy(
             "WANDB",
-            ReasoningReplayMode.DISABLED,
+            ReasoningReplayMode.REASONING,
             include_extra_body=True,
             extra_body_validator=validate_extra_body_does_not_override_reasoning_fields,
             default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
@@ -409,7 +451,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
     "azure_openai": OpenAIChatProfile(
         _policy(
             "AZURE_OPENAI",
-            ReasoningReplayMode.THINK_TAGS,
+            ReasoningReplayMode.REASONING_CONTENT,
             max_tokens_field="max_completion_tokens",
         ),
         NamedEffortReasoning(
@@ -420,39 +462,51 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
         model_ids_are_routable=False,
     ),
     "mistral_codestral": OpenAIChatProfile(
-        _policy("CODESTRAL", ReasoningReplayMode.THINK_TAGS),
+        _policy("CODESTRAL", ReasoningReplayMode.REASONING_CONTENT),
         NO_REASONING,
-    ),
-    "opencode_zen": OpenAIChatProfile(
-        _policy("OPENCODE_ZEN", ReasoningReplayMode.REASONING_CONTENT),
-        NO_REASONING,
-    ),
-    "opencode_go": OpenAIChatProfile(
-        _policy("OPENCODE_GO", ReasoningReplayMode.REASONING_CONTENT),
-        NO_REASONING,
+        model_listing=OpenAIModelListing(
+            input_modality_boolean_paths=(
+                (
+                    ModelInputModality.TEXT,
+                    ("capabilities", "completion_chat"),
+                ),
+                (ModelInputModality.IMAGE, ("capabilities", "vision")),
+            ),
+            context_window_tokens_path=("max_context_length",),
+        ),
     ),
     "vercel": OpenAIChatProfile(
         _policy(
             "VERCEL",
-            ReasoningReplayMode.THINK_TAGS,
+            ReasoningReplayMode.REASONING_CONTENT,
             include_extra_body=True,
             extra_body_validator=validate_extra_body_does_not_override_reasoning_fields,
         ),
         ReasoningObject(_ALL_EFFORTS),
+        model_listing=OpenAIModelListing(
+            input_modalities_path=("modalities", "input"),
+            thinking_sequence_path=("supported_parameters",),
+            context_window_tokens_path=("context_window",),
+            max_output_tokens_path=("max_tokens",),
+        ),
     ),
     "bedrock": OpenAIChatProfile(
-        _policy("BEDROCK", ReasoningReplayMode.THINK_TAGS),
+        _policy("BEDROCK", ReasoningReplayMode.REASONING_CONTENT),
         NO_REASONING,
         normalize_base_url=True,
     ),
     "huggingface": OpenAIChatProfile(
         _policy(
             "HUGGINGFACE",
-            ReasoningReplayMode.DISABLED,
+            ReasoningReplayMode.REASONING_CONTENT,
             include_extra_body=True,
             extra_body_validator=validate_extra_body_does_not_override_reasoning_fields,
         ),
         NO_REASONING,
+        model_listing=OpenAIModelListing(
+            input_modalities_path=("architecture", "input_modalities"),
+            context_window_tokens_resolver=live_provider_context_window_consensus,
+        ),
     ),
     "cohere": OpenAIChatProfile(
         _policy(
@@ -536,7 +590,7 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
     "cerebras": OpenAIChatProfile(
         _policy(
             "CEREBRAS",
-            ReasoningReplayMode.THINK_TAGS,
+            ReasoningReplayMode.REASONING,
             include_extra_body=True,
             extra_body_validator=validate_extra_body_does_not_override_reasoning_fields,
             max_tokens_field="max_completion_tokens",
@@ -603,13 +657,168 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
     "nararoute": OpenAIChatProfile(
         _policy(
             "NARAROUTE",
-            ReasoningReplayMode.DISABLED,
+            ReasoningReplayMode.REASONING_CONTENT,
             default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
         ),
         NamedEffortReasoning(
             _LOW_MEDIUM_HIGH,
             enabled_value="medium",
         ),
+        model_listing=OpenAIModelListing(
+            thinking_boolean_path=("reasoning",),
+        ),
+    ),
+    "poolside": OpenAIChatProfile(
+        _policy(
+            "POOLSIDE",
+            ReasoningReplayMode.REASONING_CONTENT,
+            include_extra_body=True,
+            extra_body_validator=validate_extra_body_does_not_override_reasoning_fields,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        ChatTemplateReasoning(field="enable_thinking"),
+    ),
+    "llm7": OpenAIChatProfile(
+        _policy(
+            "LLM7",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NO_REASONING,
+        model_listing=OpenAIModelListing(
+            path="/models",
+            additional_model_ids=("default", "fast", "pro"),
+            required_path_values=(
+                (("model_type",), ("chat",)),
+                (("stream",), (True,)),
+                (("tools_calling",), (True,)),
+            ),
+            thinking_boolean_path=("reasoning",),
+            input_modalities_path=("modalities", "input"),
+            context_window_tokens_path=("context_window", "tokens"),
+        ),
+    ),
+    "lightning": OpenAIChatProfile(
+        _policy(
+            "LIGHTNING",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(
+            _LOW_MEDIUM_HIGH,
+            disabled_value="none",
+            enabled_value="medium",
+        ),
+        model_listing=OpenAIModelListing(
+            context_window_tokens_path=("context_length",),
+            max_output_tokens_path=("max_tokens",),
+            input_modalities_path=("architecture", "input_modalities"),
+        ),
+    ),
+    "experiential": OpenAIChatProfile(
+        _policy(
+            "EXPERIENTIAL",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(
+            _LOW_MEDIUM_HIGH,
+            enabled_value="medium",
+        ),
+        model_listing=OpenAIModelListing(path="/models"),
+    ),
+    "cheaperinference": OpenAIChatProfile(
+        _policy(
+            "CHEAPERINFERENCE",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(
+            _LOW_MEDIUM_HIGH,
+            enabled_value="medium",
+        ),
+        model_listing=OpenAIModelListing(
+            path="/models",
+            query_params=(("type", "text"), ("streaming", "true")),
+            required_path_values=((("type",), ("text",)),),
+            context_window_tokens_path=("context_length",),
+            max_output_tokens_path=("max_output_tokens",),
+        ),
+    ),
+    "orcarouter": OpenAIChatProfile(
+        _policy(
+            "ORCAROUTER",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(_LOW_MEDIUM_HIGH, enabled_value="medium"),
+        model_listing=OpenAIModelListing(
+            path="/models",
+            optional_sequence_items=(("supported_endpoint_types", "openai"),),
+        ),
+    ),
+    # Measured against api.atlascloud.ai/v1 across DeepSeek, GLM, Kimi, Qwen, MiniMax,
+    # OpenAI, Anthropic, Google and xAI models: only ``high`` and ``xhigh`` are
+    # accepted by every model (``none`` is a 400 for glm-5.3, minimax-m2.7 and
+    # gpt-5.5, ``low``/``medium`` for qwen3.5-plus, ``max`` for several), so the
+    # efforts map onto those two and "off" sends no field.
+    "atlascloud": OpenAIChatProfile(
+        _policy(
+            "ATLASCLOUD",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(
+            (
+                (ReasoningEffort.MINIMAL, "high"),
+                (ReasoningEffort.LOW, "high"),
+                (ReasoningEffort.MEDIUM, "high"),
+                (ReasoningEffort.HIGH, "high"),
+                (ReasoningEffort.XHIGH, "xhigh"),
+                (ReasoningEffort.MAX, "xhigh"),
+            ),
+            enabled_value="high",
+        ),
+        model_listing=OpenAIModelListing(
+            path="/models",
+            # ``supported_features`` under-reports reasoning (deepseek-v4-flash lists
+            # only tools yet returns reasoning tokens), so thinking is left unknown.
+            input_modalities_path=("input_modalities",),
+            context_window_tokens_path=("context_length",),
+            max_output_tokens_path=("max_output_length",),
+        ),
+    ),
+    "xkiro": OpenAIChatProfile(
+        _policy(
+            "XKIRO",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(
+            _ALL_EFFORTS, disabled_value="none", enabled_value="adaptive"
+        ),
+        model_listing=OpenAIModelListing(
+            path="/models",
+            thinking_boolean_path=("capabilities", "reasoning"),
+            fixed_input_modalities=_TEXT_INPUT_MODALITIES,
+            input_modality_boolean_paths=(
+                (ModelInputModality.IMAGE, ("capabilities", "vision")),
+            ),
+            context_window_tokens_path=("context_length",),
+            max_output_tokens_path=("max_output_tokens",),
+        ),
+    ),
+    "opper": OpenAIChatProfile(
+        _policy(
+            "OPPER",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NamedEffortReasoning(
+            _LOW_MEDIUM_HIGH,
+            enabled_value="medium",
+        ),
+        model_listing=OpenAIModelListing(path="/models"),
     ),
     "ollama_cloud": OpenAIChatProfile(
         _policy(
@@ -627,14 +836,14 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
     "tokenrouter": OpenAIChatProfile(
         _policy(
             "TOKENROUTER",
-            ReasoningReplayMode.DISABLED,
+            ReasoningReplayMode.REASONING_CONTENT,
         ),
         NO_REASONING,
     ),
     "llamacpp": OpenAIChatProfile(
         _policy(
             "LLAMACPP",
-            ReasoningReplayMode.THINK_TAGS,
+            ReasoningReplayMode.REASONING_CONTENT,
             default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
         ),
         LLAMACPP_REASONING,
@@ -653,5 +862,14 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
         ),
         normalize_base_url=True,
         reasoning_delta_field="reasoning",
+    ),
+    "scaleway": OpenAIChatProfile(
+        _policy(
+            "SCALEWAY",
+            ReasoningReplayMode.REASONING_CONTENT,
+            default_max_tokens=ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
+        ),
+        NO_REASONING,
+        model_listing=OpenAIModelListing(path="/models"),
     ),
 }

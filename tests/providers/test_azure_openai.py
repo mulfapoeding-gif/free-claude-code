@@ -13,6 +13,7 @@ from tests.providers.support import (
     make_provider_config,
     profiled_provider,
 )
+from tests.wire_payload import array_payload, object_payload
 
 AZURE_OPENAI_BASE_URL = "https://example-resource.openai.azure.com/openai/v1/"
 AZURE_OPENAI_DEPLOYMENT = "gpt-5.1"
@@ -31,7 +32,7 @@ def _provider() -> OpenAIChatProvider:
 
 def test_init_uses_resource_v1_url_and_api_key() -> None:
     with patch(
-        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI"
+        "free_claude_code.providers.openai_chat.client.AsyncOpenAI"
     ) as openai_client:
         provider = _provider()
 
@@ -62,17 +63,25 @@ def test_request_uses_deployment_name_modern_token_field_tools_and_reasoning() -
         ],
     )
 
-    body = _provider()._build_request_body(
+    body = _provider()._chat._build_request_body(
         request,
         reasoning=ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
     )
 
     assert body["model"] == AZURE_OPENAI_DEPLOYMENT
-    assert body["messages"][0] == {"role": "system", "content": "System prompt"}
+    assert array_payload(body["messages"])[0] == {
+        "role": "system",
+        "content": "System prompt",
+    }
     assert body["max_completion_tokens"] == 100
     assert "max_tokens" not in body
     assert body["reasoning_effort"] == "high"
-    assert body["tools"][0]["function"]["name"] == "read_file"
+    assert (
+        object_payload(object_payload(array_payload(body["tools"])[0])["function"])[
+            "name"
+        ]
+        == "read_file"
+    )
 
 
 @pytest.mark.parametrize(
@@ -88,7 +97,7 @@ def test_reasoning_uses_azure_supported_provider_vocabulary(
     policy: ReasoningPolicy,
     expected: str,
 ) -> None:
-    body = _provider()._build_request_body(
+    body = _provider()._chat._build_request_body(
         make_messages_request(
             AZURE_OPENAI_DEPLOYMENT,
             temperature=None,
@@ -100,7 +109,7 @@ def test_reasoning_uses_azure_supported_provider_vocabulary(
     assert body["reasoning_effort"] == expected
 
 
-def test_reasoning_history_replays_as_portable_think_tags() -> None:
+def test_reasoning_history_replays_in_native_field() -> None:
     request = make_messages_request(
         AZURE_OPENAI_DEPLOYMENT,
         temperature=None,
@@ -117,22 +126,25 @@ def test_reasoning_history_replays_as_portable_think_tags() -> None:
         ],
     )
 
-    body = _provider()._build_request_body(request)
+    body = _provider()._chat._build_request_body(request)
     assistant = next(
-        message for message in body["messages"] if message["role"] == "assistant"
+        message
+        for message in array_payload(body["messages"])
+        if object_payload(message)["role"] == "assistant"
     )
 
-    assert assistant["content"] == (
-        "<think>\nInspect the repository.\n</think>\n\nI found the file."
-    )
-    assert "reasoning_content" not in assistant
-    assert "reasoning" not in assistant
+    assert object_payload(assistant)["content"] == "I found the file."
+    assert object_payload(assistant)["reasoning_content"] == "Inspect the repository."
+    assert object_payload(assistant)["reasoning_content"] == "Inspect the repository."
+    assert "reasoning" not in object_payload(assistant)
 
 
 @pytest.mark.asyncio
-async def test_model_discovery_does_not_advertise_model_ids_as_deployments() -> None:
+async def test_model_discovery_does_not_advertise_model_ids_as_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     provider = _provider()
-    provider._client.models.list = AsyncMock(
+    mock_list = AsyncMock(
         return_value=SimpleNamespace(
             data=[
                 SimpleNamespace(id="gpt-5.1"),
@@ -140,6 +152,7 @@ async def test_model_discovery_does_not_advertise_model_ids_as_deployments() -> 
             ]
         )
     )
+    monkeypatch.setattr(provider._client.models, "list", mock_list)
 
     assert await provider.list_model_infos() == frozenset()
-    provider._client.models.list.assert_awaited_once_with()
+    mock_list.assert_awaited_once_with()

@@ -17,6 +17,7 @@ from tests.providers.support import (
     profiled_provider,
     reasoning_for,
 )
+from tests.wire_payload import object_payload
 
 
 @pytest.fixture
@@ -26,27 +27,27 @@ def kimi_provider():
         make_provider_config(
             api_key="test_kimi_key",
             base_url=KIMI_DEFAULT_BASE,
-            rate_limit=10,
-            rate_window=60,
         ),
         admission=immediate_admission(),
     )
 
 
-def test_init_uses_openai_chat_provider(kimi_provider):
+def test_init_uses_openai_chat_provider(kimi_provider: OpenAIChatProvider) -> None:
     assert isinstance(kimi_provider, OpenAIChatProvider)
     assert kimi_provider._api_key == "test_kimi_key"
     assert kimi_provider._base_url == "https://api.moonshot.ai/v1"
 
 
-def test_build_request_body_openai_chat(kimi_provider):
+def test_build_request_body_openai_chat(kimi_provider: OpenAIChatProvider) -> None:
     request = MessagesRequest(
         model="kimi-k2.5",
         max_tokens=50,
         messages=[Message(role="user", content="hi")],
     )
 
-    body = kimi_provider._build_request_body(request, reasoning=reasoning_for(request))
+    body = kimi_provider._chat._build_request_body(
+        request, reasoning=reasoning_for(request)
+    )
 
     assert body["model"] == "kimi-k2.5"
     assert body["max_tokens"] == 50
@@ -54,18 +55,24 @@ def test_build_request_body_openai_chat(kimi_provider):
     assert "extra_body" not in body
 
 
-def test_build_request_body_default_max_tokens(kimi_provider):
+def test_build_request_body_default_max_tokens(
+    kimi_provider: OpenAIChatProvider,
+) -> None:
     request = MessagesRequest(
         model="m",
         messages=[Message(role="user", content="x")],
     )
 
-    body = kimi_provider._build_request_body(request, reasoning=reasoning_for(request))
+    body = kimi_provider._chat._build_request_body(
+        request, reasoning=reasoning_for(request)
+    )
 
     assert body["max_tokens"] == ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
 
 
-def test_build_request_body_rejects_caller_extra_body(kimi_provider):
+def test_build_request_body_rejects_caller_extra_body(
+    kimi_provider: OpenAIChatProvider,
+) -> None:
     request = MessagesRequest.model_validate(
         {
             "model": "m",
@@ -75,10 +82,14 @@ def test_build_request_body_rejects_caller_extra_body(kimi_provider):
     )
 
     with pytest.raises(InvalidRequestError, match="Kimi Chat Completions"):
-        kimi_provider._build_request_body(request, reasoning=reasoning_for(request))
+        kimi_provider._chat._build_request_body(
+            request, reasoning=reasoning_for(request)
+        )
 
 
-def test_build_request_body_disables_kimi_thinking(kimi_provider):
+def test_build_request_body_disables_kimi_thinking(
+    kimi_provider: OpenAIChatProvider,
+) -> None:
     request = MessagesRequest.model_validate(
         {
             "model": "m",
@@ -87,26 +98,32 @@ def test_build_request_body_disables_kimi_thinking(kimi_provider):
         }
     )
 
-    body = kimi_provider._build_request_body(request, reasoning=reasoning_for(request))
+    body = kimi_provider._chat._build_request_body(
+        request, reasoning=reasoning_for(request)
+    )
 
-    assert body["extra_body"]["thinking"] == {"type": "disabled"}
+    assert object_payload(body["extra_body"])["thinking"] == {"type": "disabled"}
 
 
 @pytest.mark.asyncio
-async def test_model_list_uses_openai_client_models_endpoint(kimi_provider):
-    kimi_provider._client.models.list = AsyncMock(
+async def test_model_list_uses_openai_client_models_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    kimi_provider: OpenAIChatProvider,
+) -> None:
+    mock_list = AsyncMock(
         return_value=SimpleNamespace(data=[SimpleNamespace(id="kimi-k2.5")])
     )
+    monkeypatch.setattr(kimi_provider._client.models, "list", mock_list)
 
     assert await kimi_provider.list_model_infos() == frozenset(
         {ProviderModelInfo("kimi-k2.5")}
     )
 
-    kimi_provider._client.models.list.assert_awaited_once_with()
+    mock_list.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_cleanup_closes_openai_client(kimi_provider):
+async def test_cleanup_closes_openai_client(kimi_provider: OpenAIChatProvider) -> None:
     kimi_provider._client = MagicMock()
     kimi_provider._client.close = AsyncMock()
 

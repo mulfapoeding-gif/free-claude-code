@@ -12,27 +12,34 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .stream_contracts import parse_sse_text
+from free_claude_code.core.failures import ExecutionFailure, FailureKind
+from free_claude_code.core.json_types import JsonObject, JsonValue, load_json_value
+
+from .content import streamed_tool_arguments
+from .stream_contracts import SSEEvent
+from .streaming.decoder import AnthropicSSEDecoder
 
 __all__ = ["aggregate_anthropic_sse_to_message"]
 
 
 async def aggregate_anthropic_sse_to_message(
     stream: AsyncIterator[str],
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
     """Assemble a complete Messages JSON body from an Anthropic SSE stream.
 
-    Returns ``(message_body, error)`` where ``error`` is the payload of a
-    top-level ``event: error`` if one arrived, else ``None``.
+    Returns ``(message_body, error, complete)`` where ``error`` is the payload
+    of a top-level ``event: error`` if one arrived and ``complete`` records
+    whether the stream emitted ``message_stop``.
     """
-    buffer = ""
+    decoder = AnthropicSSEDecoder()
     message: dict[str, Any] = {}
-    blocks: dict[int, dict[str, Any]] = {}
+    blocks: dict[int, JsonObject] = {}
     parts: dict[int, list[str]] = {}
     error: dict[str, Any] | None = None
+    complete = False
 
     def handle_payload(payload: dict[str, Any]) -> None:
-        nonlocal message, error
+        nonlocal message, error, complete
         ptype = payload.get("type")
         if ptype == "message_start":
             started = payload.get("message")
@@ -60,7 +67,16 @@ async def aggregate_anthropic_sse_to_message(
             elif dtype == "input_json_delta":
                 parts[idx].append(str(delta.get("partial_json", "")))
             elif dtype == "signature_delta":
-                blocks[idx]["signature"] = str(delta.get("signature", ""))
+                blocks[idx]["signature"] = str(blocks[idx].get("signature", "")) + str(
+                    delta.get("signature", "")
+                )
+            elif dtype == "citations_delta":
+                citation = delta.get("citation")
+                citations: object = blocks[idx].get("citations")
+                if citations is None:
+                    citations = list[JsonValue]()
+                if isinstance(citation, dict) and isinstance(citations, list):
+                    blocks[idx]["citations"] = [*citations, dict(citation)]
         elif ptype == "message_delta":
             delta = payload.get("delta")
             if isinstance(delta, dict):
@@ -76,7 +92,7 @@ async def aggregate_anthropic_sse_to_message(
                     else {}
                 )
                 merged.update(
-                    {k: v for k, v in usage.items() if isinstance(v, int | dict)}
+                    {k: v for k, v in usage.items() if isinstance(v, (int, dict))}
                 )
                 message["usage"] = merged
         elif ptype == "error":
@@ -86,13 +102,17 @@ async def aggregate_anthropic_sse_to_message(
                 if isinstance(err, dict)
                 else {"type": "api_error", "message": "provider error"}
             )
+        elif ptype == "message_stop":
+            complete = True
+
+    def handle_event(event: SSEEvent) -> None:
+        handle_payload(event.data)
 
     async for chunk in stream:
-        buffer += chunk
-        while "\n\n" in buffer:
-            raw_event, buffer = buffer.split("\n\n", 1)
-            for event in parse_sse_text(raw_event + "\n\n"):
-                handle_payload(event.data)
+        for event in decoder.feed(chunk):
+            handle_event(event)
+    for event in decoder.finish():
+        handle_event(event)
 
     content: list[dict[str, Any]] = []
     for idx in sorted(blocks):
@@ -104,14 +124,22 @@ async def aggregate_anthropic_sse_to_message(
         elif btype == "thinking":
             block["thinking"] = str(block.get("thinking", "")) + accumulated
             block.setdefault("signature", "")
-        elif btype == "tool_use":
-            if accumulated.strip():
-                try:
-                    block["input"] = json.loads(accumulated)
-                except json.JSONDecodeError:
-                    block["input"] = block.get("input") or {}
-            elif not isinstance(block.get("input"), dict):
-                block["input"] = {}
+        elif btype == "tool_use" and error is None:
+            try:
+                value = load_json_value(
+                    streamed_tool_arguments(accumulated, block.get("input"))
+                )
+                if not isinstance(value, dict):
+                    raise ValueError("Tool input must be an object.")
+                json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (ValueError, RecursionError) as exc:
+                raise ExecutionFailure(
+                    FailureKind.UPSTREAM,
+                    502,
+                    "Provider tool arguments cannot be represented as a Messages input object.",
+                    False,
+                ) from exc
+            block["input"] = value
         content.append(block)
 
     message["content"] = content
@@ -125,4 +153,4 @@ async def aggregate_anthropic_sse_to_message(
     usage.setdefault("input_tokens", 0)
     usage.setdefault("output_tokens", 0)
     message["usage"] = usage
-    return message, error
+    return message, error, complete

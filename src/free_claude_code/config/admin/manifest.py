@@ -4,11 +4,11 @@ from collections.abc import Iterable
 
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from free_claude_code.config.reasoning import (
+    FALLBACK_REASONING_PREFERENCES,
     ROOT_REASONING_PREFERENCES,
     ROUTE_REASONING_PREFERENCES,
     ReasoningPreference,
 )
-from free_claude_code.config.settings import Settings
 
 from .provider_manifest import provider_field_specs
 from .specs import ConfigFieldSpec, ConfigOptionSpec, ConfigSectionSpec
@@ -42,12 +42,7 @@ SECTIONS: tuple[ConfigSectionSpec, ...] = (
     ConfigSectionSpec(
         "models",
         "Model Routing",
-        "Search discovered provider models or enter a provider/model slug.",
-    ),
-    ConfigSectionSpec(
-        "reasoning",
-        "Reasoning",
-        "Client reasoning policy and route-specific overrides.",
+        "Choose a model and effort together. Tier overrides can inherit the defaults.",
     ),
     ConfigSectionSpec(
         "runtime",
@@ -131,52 +126,55 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         "models",
         "model_list",
         settings_attr="model_fallbacks",
+        options=_reasoning_options(FALLBACK_REASONING_PREFERENCES),
         description=(
-            "Tried in order after the selected model exhausts retryable provider "
-            "failures. Applies to every client. One request may reach multiple "
-            "providers and consume usage at each."
+            "Tried in order when the selected provider/model fails before output "
+            "starts. Applies to every client. One request may reach multiple "
+            "providers and consume usage at each. Native Anthropic Messages requests "
+            "use only other Anthropic models as fallbacks."
         ),
     ),
     ConfigFieldSpec(
         "REASONING_POLICY",
-        "Reasoning Policy",
-        "reasoning",
+        "Default Effort",
+        "models",
         "select",
         settings_attr="reasoning_policy",
         options=_reasoning_options(ROOT_REASONING_PREFERENCES),
         description=(
-            "From client preserves CLI effort. Providers translate only the controls "
-            "their API supports."
+            "Used by inherited routes and direct provider/model requests. From client "
+            "preserves CLI effort. Native Anthropic primary requests use client "
+            "thinking controls."
         ),
     ),
     ConfigFieldSpec(
         "REASONING_FABLE",
-        "Fable Reasoning",
-        "reasoning",
+        "Fable Effort",
+        "models",
         "select",
         settings_attr="reasoning_fable",
         options=_reasoning_options(ROUTE_REASONING_PREFERENCES),
     ),
     ConfigFieldSpec(
         "REASONING_OPUS",
-        "Opus Reasoning",
-        "reasoning",
+        "Opus Effort",
+        "models",
         "select",
         settings_attr="reasoning_opus",
         options=_reasoning_options(ROUTE_REASONING_PREFERENCES),
     ),
     ConfigFieldSpec(
         "REASONING_SONNET",
-        "Sonnet Reasoning",
-        "reasoning",
+        "Sonnet Effort",
+        "models",
         "select",
         settings_attr="reasoning_sonnet",
         options=_reasoning_options(ROUTE_REASONING_PREFERENCES),
     ),
     ConfigFieldSpec(
         "REASONING_HAIKU",
-        "Haiku Reasoning",
-        "reasoning",
+        "Haiku Effort",
+        "models",
         "select",
         settings_attr="reasoning_haiku",
         options=_reasoning_options(ROUTE_REASONING_PREFERENCES),
@@ -225,17 +223,15 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         settings_attr="provider_max_concurrency",
     ),
     ConfigFieldSpec(
-        "PROVIDER_PROGRESS_TIMEOUT",
-        "Provider Progress Timeout",
+        "PROVIDER_MAX_ATTEMPTS",
+        "Provider Max Attempts",
         "runtime",
         "number",
-        settings_attr="provider_progress_timeout",
+        settings_attr="provider_max_attempts",
         description=(
-            "Maximum seconds without a non-empty protocol event, including "
-            "provider admission, retries, and backoff. Independent of HTTP Read "
-            "Timeout."
+            "Total tries per model for one request, including the first. Retries, "
+            "mid-stream continuations, and model discovery all count against it."
         ),
-        advanced=True,
     ),
     ConfigFieldSpec(
         "HTTP_READ_TIMEOUT",
@@ -389,51 +385,15 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         session_sensitive=True,
     ),
     ConfigFieldSpec(
-        "FAST_PREFIX_DETECTION",
-        "Fast Prefix Detection",
-        "runtime",
-        "boolean",
-        settings_attr="fast_prefix_detection",
-        advanced=True,
-    ),
-    ConfigFieldSpec(
-        "ENABLE_NETWORK_PROBE_MOCK",
-        "Network Probe Mock",
-        "runtime",
-        "boolean",
-        settings_attr="enable_network_probe_mock",
-        advanced=True,
-    ),
-    ConfigFieldSpec(
-        "ENABLE_TITLE_GENERATION_SKIP",
-        "Title Generation Skip",
-        "runtime",
-        "boolean",
-        settings_attr="enable_title_generation_skip",
-        advanced=True,
-    ),
-    ConfigFieldSpec(
-        "ENABLE_SUGGESTION_MODE_SKIP",
-        "Suggestion Mode Skip",
-        "runtime",
-        "boolean",
-        settings_attr="enable_suggestion_mode_skip",
-        advanced=True,
-    ),
-    ConfigFieldSpec(
-        "ENABLE_FILEPATH_EXTRACTION_MOCK",
-        "Filepath Extraction Mock",
-        "runtime",
-        "boolean",
-        settings_attr="enable_filepath_extraction_mock",
-        advanced=True,
-    ),
-    ConfigFieldSpec(
         "ENABLE_WEB_SERVER_TOOLS",
         "Web Server Tools",
         "web_tools",
         "boolean",
         settings_attr="enable_web_server_tools",
+        description=(
+            "Let Claude Code use WebSearch through FCC and allow forced local web "
+            "tools. Disable to prevent local web access."
+        ),
     ),
     ConfigFieldSpec(
         "WEB_FETCH_ALLOWED_SCHEMES",
@@ -580,18 +540,6 @@ FIELDS: tuple[ConfigFieldSpec, ...] = (
     *_catalog_smoke_fields(),
 )
 FIELD_BY_KEY = {field.key: field for field in FIELDS}
-
-
-def field_input_key(field: ConfigFieldSpec) -> str | None:
-    """Return the Settings input key used for a manifest field."""
-
-    if field.settings_attr is None:
-        return None
-    model_field = Settings.model_fields[field.settings_attr]
-    alias = model_field.validation_alias
-    if alias is None:
-        return field.settings_attr
-    return str(alias)
 
 
 def env_keys() -> frozenset[str]:

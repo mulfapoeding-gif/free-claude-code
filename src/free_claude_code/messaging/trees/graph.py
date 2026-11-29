@@ -207,7 +207,7 @@ class MessageTreeGraph:
             if node_scope_from_snapshot(node_data) not in (None, snapshot.scope):
                 raise ValueError("Tree snapshot contains a cross-scope node")
             node = node_from_snapshot(node_data, snapshot.scope)
-            if str(snapshot_node_id) != node.node_id:
+            if snapshot_node_id != node.node_id:
                 raise ValueError("Tree snapshot node key does not match its node ID")
             if node.status_message_id == node.node_id:
                 raise ValueError("Prompt and status message IDs must be distinct")
@@ -248,3 +248,17 @@ class MessageTreeGraph:
         if set(graph.get_descendants(graph.root_id)) != set(graph._nodes):
             raise ValueError("Tree snapshot contains a disconnected branch")
         return graph
+
+
+def normalize_tree_snapshot(snapshot: TreeSnapshot) -> TreeSnapshot:
+    """Validate domain links and return detached records in parent-first order."""
+    graph = MessageTreeGraph.from_snapshot(snapshot)
+    normalized = graph.snapshot()
+    return TreeSnapshot(
+        normalized.scope,
+        normalized.root_id,
+        {
+            node_id: normalized.nodes[node_id]
+            for node_id in graph.get_descendants(graph.root_id)
+        },
+    )

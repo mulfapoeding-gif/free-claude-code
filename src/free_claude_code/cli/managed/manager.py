@@ -5,7 +5,7 @@ import uuid
 
 from loguru import logger
 
-from free_claude_code.cli.claude_env import CLAUDE_BINARY_NAME
+from free_claude_code.harnesses.claude import CLAUDE_BINARY_NAME
 
 from .session import ManagedClaudeSession
 
@@ -198,7 +198,7 @@ class ManagedClaudeSessionManager:
                 )
             logger.info("All sessions stopped")
 
-    def get_stats(self) -> dict:
+    def get_stats(self) -> dict[str, int]:
         """Get session statistics."""
         return {
             "active_sessions": len(self._sessions),

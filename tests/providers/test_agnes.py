@@ -22,6 +22,7 @@ from tests.providers.support import (
     profiled_provider,
     reasoning_for,
 )
+from tests.wire_payload import array_payload, object_payload
 
 
 @pytest.fixture
@@ -31,8 +32,6 @@ def agnes_provider() -> OpenAIChatProvider:
         make_provider_config(
             api_key="test-agnes-key",
             base_url=AGNES_DEFAULT_BASE,
-            rate_limit=10,
-            rate_window=60,
         ),
         admission=immediate_admission(provider_name="agnes"),
     )
@@ -88,22 +87,30 @@ def test_build_request_body_preserves_common_chat_tools_and_images(
         ],
     )
 
-    body = agnes_provider._build_request_body(
+    body = agnes_provider._chat._build_request_body(
         request,
         reasoning=reasoning_for(request),
     )
 
     assert body["model"] == "agnes-2.0-flash"
     assert body["max_tokens"] == ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
-    assert body["messages"][0] == {"role": "system", "content": "Be concise."}
-    assert body["messages"][1]["content"] == [
+    assert array_payload(body["messages"])[0] == {
+        "role": "system",
+        "content": "Be concise.",
+    }
+    assert object_payload(array_payload(body["messages"])[1])["content"] == [
         {"type": "text", "text": "Inspect this image."},
         {
             "type": "image_url",
             "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
         },
     ]
-    assert body["tools"][0]["function"]["name"] == "inspect_image"
+    assert (
+        object_payload(object_payload(array_payload(body["tools"])[0])["function"])[
+            "name"
+        ]
+        == "inspect_image"
+    )
 
 
 @pytest.mark.parametrize(
@@ -117,7 +124,7 @@ def test_build_request_body_encodes_documented_thinking_control(
 ) -> None:
     request = _request()
 
-    body = agnes_provider._build_request_body(request, reasoning=reasoning)
+    body = agnes_provider._chat._build_request_body(request, reasoning=reasoning)
 
     assert body["extra_body"] == {"chat_template_kwargs": {"enable_thinking": enabled}}
 
@@ -127,7 +134,7 @@ def test_build_request_body_omits_thinking_control_for_provider_default(
 ) -> None:
     request = _request()
 
-    body = agnes_provider._build_request_body(
+    body = agnes_provider._chat._build_request_body(
         request,
         reasoning=ReasoningPolicy.provider_default(),
     )
@@ -135,7 +142,7 @@ def test_build_request_body_omits_thinking_control_for_provider_default(
     assert "extra_body" not in body
 
 
-def test_build_request_body_replays_reasoning_in_content_not_undocumented_field(
+def test_build_request_body_keeps_readable_reasoning_separate(
     agnes_provider: OpenAIChatProvider,
 ) -> None:
     request = _request(
@@ -152,15 +159,16 @@ def test_build_request_body_replays_reasoning_in_content_not_undocumented_field(
         ]
     )
 
-    body = agnes_provider._build_request_body(
+    body = agnes_provider._chat._build_request_body(
         request,
         reasoning=reasoning_for(request),
     )
 
-    assistant = body["messages"][1]
+    assistant = array_payload(body["messages"])[1]
     assert assistant == {
         "role": "assistant",
-        "content": "<think>\nWork through it.\n</think>\n\nThe answer is 42.",
+        "content": "The answer is 42.",
+        "reasoning_content": "Work through it.",
     }
 
 
@@ -172,7 +180,7 @@ def test_build_request_body_rejects_caller_reasoning_override(
     request = _request(extra_body={field: "caller-owned"})
 
     with pytest.raises(InvalidRequestError, match="must not override reasoning"):
-        agnes_provider._build_request_body(request, reasoning=REASONING_ON)
+        agnes_provider._chat._build_request_body(request, reasoning=REASONING_ON)
 
 
 @pytest.mark.asyncio
@@ -203,7 +211,7 @@ async def test_model_catalog_uses_documented_endpoint_and_auth() -> None:
         return AsyncOpenAI(*args, **kwargs)
 
     with patch(
-        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI",
+        "free_claude_code.providers.openai_chat.client.AsyncOpenAI",
         side_effect=build_client,
     ):
         provider = profiled_provider(
@@ -211,8 +219,6 @@ async def test_model_catalog_uses_documented_endpoint_and_auth() -> None:
             make_provider_config(
                 api_key="wire-agnes-key",
                 base_url=AGNES_DEFAULT_BASE,
-                rate_limit=10,
-                rate_window=60,
             ),
             admission=immediate_admission(provider_name="agnes"),
         )

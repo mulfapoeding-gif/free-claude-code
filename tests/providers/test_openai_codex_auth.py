@@ -9,16 +9,20 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from aiohttp.web import AppRunner
 
 from free_claude_code.application.connected_accounts import (
     ConnectedAccountLoginMode,
 )
+from free_claude_code.core.json_types import load_json_value
+from free_claude_code.providers.openai_codex import auth as openai_auth
 from free_claude_code.providers.openai_codex import login as openai_login
 from free_claude_code.providers.openai_codex.auth import (
     OpenAIAuthManager,
     OpenAIReconnectRequired,
 )
 from free_claude_code.providers.openai_codex.login import BrowserAuthorization
+from tests.wire_payload import decode_object, object_payload
 
 
 def _jwt(payload: dict[str, object]) -> str:
@@ -50,6 +54,26 @@ def _credential_document(*, expires_at: int) -> dict[str, object]:
             "fedramp": False,
         },
     }
+
+
+def test_saved_connection_inspection_has_no_client_or_write_side_effects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "openai.json"
+    monkeypatch.setattr(openai_auth, "openai_auth_path", lambda: path)
+
+    def forbidden(*args: object, **kwargs: object):
+        pytest.fail("saved inspection must not construct an HTTP client")
+
+    monkeypatch.setattr(openai_auth.httpx, "AsyncClient", forbidden)
+    assert openai_auth.saved_connection_state() == "disconnected"
+    assert not path.exists()
+    path.write_text(json.dumps(_credential_document(expires_at=1)), encoding="utf-8")
+    before = path.read_bytes()
+    assert openai_auth.saved_connection_state() == "connected"
+    assert path.read_bytes() == before
+    path.write_text('{"private":"not credentials"}', encoding="utf-8")
+    assert openai_auth.saved_connection_state() == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -87,7 +111,7 @@ async def test_auth_manager_refreshes_atomically_without_exposing_tokens(
     assert len(requests) == 1
     assert b"refresh_secret" in requests[0].content
     assert requests[0].headers["content-type"] == "application/json"
-    assert json.loads(requests[0].content) == {
+    assert load_json_value(requests[0].content) == {
         "grant_type": "refresh_token",
         "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
         "refresh_token": "refresh_secret",
@@ -95,9 +119,9 @@ async def test_auth_manager_refreshes_atomically_without_exposing_tokens(
     safe_status = json.dumps(manager.status().as_dict())
     assert "refresh_secret" not in safe_status
     assert refreshed_access not in safe_status
-    saved = json.loads(credential_path.read_text(encoding="utf-8"))
-    assert saved["credentials"]["access_token"] == refreshed_access
-    assert "email" not in saved["credentials"]
+    saved = decode_object(credential_path.read_text(encoding="utf-8"))
+    assert object_payload(saved["credentials"])["access_token"] == refreshed_access
+    assert "email" not in object_payload(saved["credentials"])
     if os.name != "nt":
         assert stat.S_IMODE(credential_path.parent.stat().st_mode) == 0o700
         assert stat.S_IMODE(credential_path.stat().st_mode) == 0o600
@@ -207,6 +231,47 @@ async def test_proactive_transient_refresh_failure_preserves_unauthorized_recove
 
 
 @pytest.mark.asyncio
+async def test_unauthorized_recovery_retries_one_transient_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    credential_path = tmp_path / "openai.json"
+    credential_path.write_text(
+        json.dumps(_credential_document(expires_at=4_000_000_000)),
+        encoding="utf-8",
+    )
+    current_access = _jwt({"exp": 4_000_000_000})
+    refreshed_access = _jwt({"exp": 4_100_000_000})
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(503, request=request)
+        return httpx.Response(
+            200,
+            json={"access_token": refreshed_access},
+            request=request,
+        )
+
+    monkeypatch.setattr(openai_auth, "_UNAUTHORIZED_REFRESH_RETRY_DELAY_SECONDS", 0)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    manager = OpenAIAuthManager(
+        credential_path=credential_path,
+        lock_path=tmp_path / "openai.lock",
+        client=client,
+    )
+
+    access = await manager.recover_unauthorized(current_access)
+
+    assert access.access_token == refreshed_access
+    assert len(requests) == 2
+    assert all(request.url.path == "/oauth/token" for request in requests)
+    await manager.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_disconnect_revokes_refresh_token_and_always_deletes_credentials(
     tmp_path: Path,
 ) -> None:
@@ -245,12 +310,12 @@ async def test_disconnect_revokes_refresh_token_and_always_deletes_credentials(
 
 @pytest.mark.asyncio
 async def test_browser_authorization_validates_state_and_returns_pkce_grant(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     callback_hosts: list[str] = []
     tcp_site = openai_login.web.TCPSite
 
-    def recording_site(runner, host: str, port: int):
+    def recording_site(runner: AppRunner, host: str, port: int):
         callback_hosts.append(host)
         return tcp_site(runner, host, port)
 
@@ -376,32 +441,35 @@ async def test_device_login_persists_account_and_reports_only_safe_state(
         client=client,
     )
 
-    pending = await manager.start_login(ConnectedAccountLoginMode.DEVICE)
-    assert pending.state == "connecting"
-    assert pending.user_code == "ABCD-EFGH"
-    for _ in range(50):
+    try:
+        pending = await manager.start_login(ConnectedAccountLoginMode.DEVICE)
+        assert pending.state == "connecting"
+        assert pending.user_code == "ABCD-EFGH"
+        login = manager._login_task
+        assert login is not None
+        await asyncio.wait_for(login, timeout=5)
         status = manager.status()
-        if status.state != "connecting":
-            break
-        await asyncio.sleep(0.01)
 
-    assert status.state == "connected"
-    assert status.email == "device@example.com"
-    serialized = json.dumps(status.as_dict())
-    assert "device_private" not in serialized
-    assert "refresh_private" not in serialized
-    assert calls == [
-        "/api/accounts/deviceauth/usercode",
-        "/api/accounts/deviceauth/token",
-        "/oauth/token",
-    ]
-    await manager.close()
-    await client.aclose()
+        assert status.state == "connected"
+        assert status.email == "device@example.com"
+        saved = decode_object((tmp_path / "openai.json").read_text(encoding="utf-8"))
+        assert object_payload(saved["credentials"])["account_id"] == "account_device"
+        serialized = json.dumps(status.as_dict())
+        assert "device_private" not in serialized
+        assert "refresh_private" not in serialized
+        assert calls == [
+            "/api/accounts/deviceauth/usercode",
+            "/api/accounts/deviceauth/token",
+            "/oauth/token",
+        ]
+    finally:
+        await manager.close()
+        await client.aclose()
 
 
 @pytest.mark.asyncio
 async def test_close_waits_for_pending_login_resource_cleanup(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     class PendingBrowser:

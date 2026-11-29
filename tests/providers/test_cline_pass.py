@@ -5,9 +5,10 @@ from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2
 import pytest
 from openai import AsyncOpenAI
+from openai.types.chat import ChatCompletionChunk
 
 from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.config.provider_catalog import CLINE_DEFAULT_BASE
@@ -17,6 +18,7 @@ from free_claude_code.core.anthropic.stream_contracts import (
     text_content,
     thinking_content,
 )
+from free_claude_code.core.history_replay import decode_replay
 from free_claude_code.core.json_types import JsonObject, JsonValue
 from free_claude_code.core.reasoning import ReasoningPolicy
 from free_claude_code.providers.model_listing import ModelListResponseError
@@ -25,10 +27,13 @@ from tests.providers.support import (
     REASONING_DEFAULT,
     REASONING_OFF,
     REASONING_ON,
+    SDKStreamDouble,
     immediate_admission,
     make_provider_config,
     profiled_provider,
+    sdk_chat_chunk,
 )
+from tests.wire_payload import array_payload, object_payload, string_payload
 
 
 @pytest.fixture
@@ -38,15 +43,13 @@ def cline_pass_provider() -> OpenAIChatProvider:
         make_provider_config(
             api_key="test-cline-key",
             base_url=CLINE_DEFAULT_BASE,
-            rate_limit=10,
-            rate_window=60,
         ),
         admission=immediate_admission(provider_name="cline_pass"),
     )
 
 
 def _provider_with_transport(
-    transport: httpx.AsyncBaseTransport,
+    transport: httpx2.AsyncBaseTransport,
     *,
     api_key: str = "wire-cline-key",
 ) -> OpenAIChatProvider:
@@ -54,10 +57,10 @@ def _provider_with_transport(
         api_key=api_key,
         base_url=CLINE_DEFAULT_BASE,
         max_retries=0,
-        http_client=httpx.AsyncClient(transport=transport),
+        http_client=httpx2.AsyncClient(transport=transport),
     )
     with patch(
-        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI",
+        "free_claude_code.providers.openai_chat.client.AsyncOpenAI",
         return_value=client,
     ):
         return profiled_provider(
@@ -65,8 +68,6 @@ def _provider_with_transport(
             make_provider_config(
                 api_key=api_key,
                 base_url=CLINE_DEFAULT_BASE,
-                rate_limit=10,
-                rate_window=60,
             ),
             admission=immediate_admission(provider_name="cline_pass"),
         )
@@ -81,15 +82,13 @@ def _request(**overrides: JsonValue) -> MessagesRequest:
     return MessagesRequest.model_validate(payload)
 
 
-class AsyncStream:
-    def __init__(self, chunks: list[SimpleNamespace]) -> None:
+class AsyncStream(SDKStreamDouble[ChatCompletionChunk]):
+    def __init__(self, chunks: list[ChatCompletionChunk]) -> None:
         self._chunks = chunks
         self.closed = False
+        super().__init__(self._iter(), close=self.aclose)
 
-    def __aiter__(self) -> AsyncIterator[SimpleNamespace]:
-        return self._iter()
-
-    async def _iter(self) -> AsyncIterator[SimpleNamespace]:
+    async def _iter(self) -> AsyncIterator[ChatCompletionChunk]:
         for chunk in self._chunks:
             yield chunk
 
@@ -103,7 +102,7 @@ def _chunk(
     reasoning: str | None = None,
     reasoning_details: list[JsonObject] | None = None,
     finish_reason: str | None = None,
-) -> SimpleNamespace:
+) -> ChatCompletionChunk:
     delta = SimpleNamespace(
         content=content,
         reasoning=reasoning,
@@ -111,7 +110,7 @@ def _chunk(
         tool_calls=None,
     )
     choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
-    return SimpleNamespace(choices=[choice], usage=None)
+    return sdk_chat_chunk(SimpleNamespace(choices=[choice], usage=None))
 
 
 def test_init_uses_documented_cline_api(
@@ -180,7 +179,7 @@ def test_build_request_body_preserves_nested_model_images_tools_and_results(
         extra_body={"provider_option": "must-not-pass-through"},
     )
 
-    body = cline_pass_provider._build_request_body(
+    body = cline_pass_provider._chat._build_request_body(
         request,
         reasoning=ReasoningPolicy.on(),
     )
@@ -188,15 +187,18 @@ def test_build_request_body_preserves_nested_model_images_tools_and_results(
     assert body["model"] == "cline-pass/kimi-k3"
     assert body["max_tokens"] == 321
     assert "max_completion_tokens" not in body
-    assert body["messages"][0] == {"role": "system", "content": "Be concise."}
-    assert body["messages"][1]["content"] == [
+    assert array_payload(body["messages"])[0] == {
+        "role": "system",
+        "content": "Be concise.",
+    }
+    assert object_payload(array_payload(body["messages"])[1])["content"] == [
         {"type": "text", "text": "Inspect this image."},
         {
             "type": "image_url",
             "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
         },
     ]
-    assert body["messages"][2]["tool_calls"] == [
+    assert object_payload(array_payload(body["messages"])[2])["tool_calls"] == [
         {
             "id": "call_inspect",
             "type": "function",
@@ -206,12 +208,17 @@ def test_build_request_body_preserves_nested_model_images_tools_and_results(
             },
         }
     ]
-    assert body["messages"][3] == {
+    assert array_payload(body["messages"])[3] == {
         "role": "tool",
         "tool_call_id": "call_inspect",
         "content": "image contents",
     }
-    assert body["tools"][0]["function"]["name"] == "inspect_image"
+    assert (
+        object_payload(object_payload(array_payload(body["tools"])[0])["function"])[
+            "name"
+        ]
+        == "inspect_image"
+    )
     assert body["tool_choice"] == {
         "type": "function",
         "function": {"name": "inspect_image"},
@@ -227,7 +234,7 @@ def test_build_request_body_adds_no_undocumented_reasoning_control_or_default_ca
     cline_pass_provider: OpenAIChatProvider,
     reasoning: ReasoningPolicy,
 ) -> None:
-    body = cline_pass_provider._build_request_body(
+    body = cline_pass_provider._chat._build_request_body(
         _request(),
         reasoning=reasoning,
     )
@@ -245,7 +252,7 @@ def test_build_request_body_adds_no_undocumented_reasoning_control_or_default_ca
         assert field not in body
 
 
-def test_build_request_body_replays_only_opaque_reasoning_details(
+def test_build_request_body_preserves_readable_and_native_reasoning(
     cline_pass_provider: OpenAIChatProvider,
 ) -> None:
     detail: JsonObject = {
@@ -270,18 +277,20 @@ def test_build_request_body_replays_only_opaque_reasoning_details(
         ]
     )
 
-    body = cline_pass_provider._build_request_body(
+    body = cline_pass_provider._chat._build_request_body(
         request,
         reasoning=ReasoningPolicy.on(),
     )
     assistant = next(
-        message for message in body["messages"] if message["role"] == "assistant"
+        message
+        for message in array_payload(body["messages"])
+        if object_payload(message)["role"] == "assistant"
     )
 
-    assert assistant["content"] == "I will inspect it."
-    assert assistant["reasoning_details"] == [detail]
-    assert "reasoning" not in assistant
-    assert "reasoning_content" not in assistant
+    assert object_payload(assistant)["content"] == "I will inspect it."
+    assert object_payload(assistant)["reasoning_details"] == [detail]
+    assert object_payload(assistant)["reasoning"] == "Need a tool."
+    assert "reasoning_content" not in object_payload(assistant)
     assert (
         cline_pass_provider._profile.reasoning_delta(
             SimpleNamespace(reasoning="next thought", reasoning_content="ignored")
@@ -315,11 +324,12 @@ async def test_stream_uses_upstream_sse_and_preserves_reasoning_details(
     ):
         event_text = "".join(
             [
-                event
-                async for event in cline_pass_provider.stream_response(
+                frame
+                async for event in cline_pass_provider.stream_messages(
                     _request(),
                     reasoning=ReasoningPolicy.on(),
                 )
+                for frame in event.frames
             ]
         )
 
@@ -330,24 +340,24 @@ async def test_stream_uses_upstream_sse_and_preserves_reasoning_details(
     assert await_args.kwargs["model"] == "cline-pass/kimi-k3"
     assert thinking_content(events) == "plan "
     assert text_content(events) == "done"
-    redacted_blocks = [
-        event.data["content_block"]
+    records = [
+        object_payload(event.data["delta"])["signature"]
         for event in events
-        if event.event == "content_block_start"
-        and event.data.get("content_block", {}).get("type") == "redacted_thinking"
+        if object_payload(event.data.get("delta", {})).get("type") == "signature_delta"
     ]
-    assert len(redacted_blocks) == 1
-    assert json.loads(redacted_blocks[0]["data"]) == detail
+    assert [decode_replay(string_payload(record)).native for record in records] == [
+        {"reasoning_details": [detail]}
+    ]
     assert stream.closed
 
 
 @pytest.mark.asyncio
 async def test_model_catalog_uses_cline_pass_collection_endpoint_and_auth() -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "recommended": [{"id": "anthropic/claude-sonnet-4-6"}],
@@ -361,7 +371,7 @@ async def test_model_catalog_uses_cline_pass_collection_endpoint_and_auth() -> N
         )
 
     provider = _provider_with_transport(
-        httpx.MockTransport(handler),
+        httpx2.MockTransport(handler),
     )
     try:
         model_infos = await provider.list_model_infos()
@@ -394,13 +404,13 @@ async def test_model_catalog_rejects_malformed_or_empty_cline_pass_collection(
     payload: JsonObject,
     message: str,
 ) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json=payload)
+        return httpx2.Response(200, json=payload)
 
-    provider = _provider_with_transport(httpx.MockTransport(handler))
+    provider = _provider_with_transport(httpx2.MockTransport(handler))
 
     try:
         with pytest.raises(ModelListResponseError, match=message):

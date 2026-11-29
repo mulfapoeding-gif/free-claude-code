@@ -7,10 +7,12 @@ from free_claude_code.core.anthropic.errors import (
     anthropic_failure_payload,
 )
 from free_claude_code.core.failures import ExecutionFailure, FailureKind
+from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.openai_responses.errors import (
     openai_error_type_for_failure,
     openai_failure_payload,
 )
+from tests.wire_payload import object_payload
 
 
 @pytest.mark.parametrize(
@@ -54,7 +56,7 @@ def test_finalized_status_502_timeout_keeps_existing_api_error_wire_type() -> No
     assert openai_failure_payload(failure)["error"]["type"] == "api_error"
 
 
-def test_only_anthropic_serialization_adds_the_client_compaction_trigger() -> None:
+def test_each_protocol_adds_its_client_compaction_trigger() -> None:
     failure = ExecutionFailure(
         kind=FailureKind.CONTEXT_WINDOW_EXCEEDED,
         status_code=400,
@@ -62,8 +64,10 @@ def test_only_anthropic_serialization_adds_the_client_compaction_trigger() -> No
         retryable=False,
     )
 
-    anthropic_error = anthropic_failure_payload(failure)["error"]
-    openai_error = openai_failure_payload(failure)["error"]
+    anthropic_payload: JsonObject = anthropic_failure_payload(failure)
+    anthropic_error = object_payload(anthropic_payload["error"])
+    openai_payload: JsonObject = openai_failure_payload(failure)
+    openai_error = object_payload(openai_payload["error"])
 
     assert anthropic_error == {
         "type": "invalid_request_error",
@@ -78,5 +82,5 @@ def test_only_anthropic_serialization_adds_the_client_compaction_trigger() -> No
         ),
         "type": "invalid_request_error",
         "param": None,
-        "code": None,
+        "code": "context_length_exceeded",
     }

@@ -1,54 +1,68 @@
 """Tests for streaming error handling in providers/nvidia_nim/client.py."""
 
-import json
+import asyncio
+from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import override
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import httpx2
 import openai
 import pytest
+from openai.types.chat import ChatCompletionChunk
 
-from free_claude_code.config.nim import NimSettings
-from free_claude_code.core.anthropic import OpenAIToolNameCodec
+from free_claude_code.api.response_streams import (
+    ManagedStreamingResponse,
+    _first_chunk_streaming_response,
+)
+from free_claude_code.application.response_collection import collect_response
+from free_claude_code.config.constants import PROVIDER_MAX_ATTEMPTS_DEFAULT
+from free_claude_code.core.anthropic.models import MessagesRequest
 from free_claude_code.core.anthropic.stream_contracts import (
+    assert_anthropic_stream_contract,
     parse_sse_text,
 )
-from free_claude_code.core.anthropic.streaming import (
-    AnthropicStreamLedger,
-    make_response_recovery_body,
-    make_text_recovery_body,
-)
-from free_claude_code.core.failures import ExecutionFailure
+from free_claude_code.core.failures import ExecutionFailure, FailureKind
+from free_claude_code.core.json_types import JsonObject, JsonValue
+from free_claude_code.core.openai_responses import OpenAIResponsesRequest
+from free_claude_code.core.openai_tool_names import OpenAIToolNameCodec
 from free_claude_code.core.reasoning import DEFAULT_REASONING_POLICY, ReasoningPolicy
-from free_claude_code.providers.admission import UPSTREAM_TRANSIENT_TOTAL_ATTEMPTS
+from free_claude_code.providers.admission import ProviderOperationKind
 from free_claude_code.providers.nvidia_nim import NvidiaNimProvider
-from free_claude_code.providers.openai_chat.provider import (
+from free_claude_code.providers.openai_chat.stream_output import (
+    AnthropicChatStreamOutput,
+)
+from free_claude_code.providers.openai_chat.transport import (
     _OpenAIChatStreamRunner,
+    _reserved_anthropic_tool_ids,
 )
-from free_claude_code.providers.openai_chat.tool_calls import (
-    OpenAIToolCallAssembler,
-    OpenAIToolCallCollector,
-    has_committed_sse_output,
-    iter_heuristic_tool_use_sse,
-)
-from free_claude_code.providers.stream_recovery import TruncatedProviderStreamError
 from tests.providers.request_factory import make_messages_request
 from tests.providers.support import (
     REASONING_OFF,
+    SDKStreamDouble,
     immediate_admission,
     make_provider_config,
+    profiled_provider,
+    sdk_chat_chunk,
+)
+from tests.wire_payload import (
+    array_payload,
+    object_array,
+    object_payload,
+    string_payload,
 )
 
 
-class AsyncStreamMock:
+class AsyncStreamMock(SDKStreamDouble[ChatCompletionChunk]):
     """Async iterable mock that yields chunks then optionally raises."""
 
-    def __init__(self, chunks, error=None):
+    def __init__(
+        self, chunks: list[ChatCompletionChunk], error: BaseException | None = None
+    ):
         self._chunks = chunks
         self._error = error
-
-    def __aiter__(self):
-        return self._aiter()
+        super().__init__(self._aiter())
 
     async def _aiter(self):
         for chunk in self._chunks:
@@ -57,23 +71,51 @@ class AsyncStreamMock:
             raise self._error
 
 
-def _recovery_output(
-    text: str = "",
-    thinking: str = "",
-    tool_calls: tuple[dict, ...] = (),
-) -> SimpleNamespace:
-    return SimpleNamespace(text=text, thinking=thinking, tool_calls=tool_calls)
-
-
 class ClosableAsyncStreamMock(AsyncStreamMock):
     """Async stream mock that records cleanup."""
 
-    def __init__(self, chunks, error=None):
+    def __init__(
+        self,
+        chunks: list[ChatCompletionChunk],
+        error: BaseException | None = None,
+        *,
+        close_error: BaseException | None = None,
+    ):
         super().__init__(chunks, error=error)
         self.closed = False
+        self.close_calls = 0
+        self._close_error = close_error
 
     async def aclose(self):
+        self.close_calls += 1
         self.closed = True
+        if self._close_error is not None:
+            raise self._close_error
+
+    @override
+    async def close(self):
+        await super().close()
+        await self.aclose()
+
+
+class BlockingClosableAsyncStreamMock(SDKStreamDouble[None]):
+    """Async stream that blocks until its consumer is cancelled."""
+
+    def __init__(self, *, close_error: BaseException | None = None):
+        self.entered = asyncio.Event()
+        self.close_calls = 0
+        self._close_error = close_error
+        super().__init__(self._aiter(), close=self.aclose)
+
+    async def _aiter(self):
+        self.entered.set()
+        await asyncio.Event().wait()
+        yield
+
+    async def aclose(self):
+        self.close_calls += 1
+        if self._close_error is not None:
+            raise self._close_error
 
 
 def _make_provider():
@@ -81,19 +123,18 @@ def _make_provider():
     config = make_provider_config(
         api_key="test_key",
         base_url="https://test.api.nvidia.com/v1",
-        rate_limit=10,
-        rate_window=60,
     )
     return NvidiaNimProvider(
         config,
-        nim_settings=NimSettings(),
         admission=immediate_admission(),
     )
 
 
-def _make_tool_assembler(provider: NvidiaNimProvider) -> OpenAIToolCallAssembler:
-    return OpenAIToolCallAssembler(
-        record_extra_content=provider._record_tool_call_extra_content
+def _make_anthropic_output() -> AnthropicChatStreamOutput:
+    return AnthropicChatStreamOutput(
+        message_id="msg_test",
+        model="test-model",
+        input_tokens=0,
     )
 
 
@@ -117,39 +158,104 @@ def _make_request(model: str = "test-model", stream: bool = True, **overrides: o
 def _make_stream_runner(
     provider: NvidiaNimProvider,
     *,
-    request=None,
+    request: MessagesRequest | None = None,
     request_id: str | None = None,
 ) -> _OpenAIChatStreamRunner:
+    concrete_request = request or _make_request()
     return _OpenAIChatStreamRunner(
-        provider,
-        request=request or _make_request(),
+        provider._chat,
+        body=provider._chat._build_request_body(concrete_request),
+        tool_names=OpenAIToolNameCodec.from_request(concrete_request),
+        reserved_tool_ids=_reserved_anthropic_tool_ids(concrete_request),
+        output_factory=_make_anthropic_output,
         input_tokens=0,
         request_id=request_id,
-        response_model=None,
+        response_model=concrete_request.model,
         reasoning=DEFAULT_REASONING_POLICY,
     )
 
 
 def _make_chunk(
-    content=None, finish_reason=None, tool_calls=None, reasoning_content=None
+    content: str | None = None,
+    finish_reason: str | None = None,
+    tool_calls: Sequence[SimpleNamespace | MagicMock] | None = None,
+    reasoning_content: str | None = None,
 ):
-    """Create a mock streaming chunk."""
-    delta = MagicMock()
-    delta.content = content
-    delta.tool_calls = tool_calls
-    delta.reasoning_content = reasoning_content
+    from openai._models import construct_type
+    from openai.types.chat import ChatCompletionChunk
+    from openai.types.chat.chat_completion_chunk import Choice
 
-    choice = MagicMock()
-    choice.delta = delta
-    choice.finish_reason = finish_reason
+    calls = [
+        tool
+        if isinstance(tool, dict)
+        else {
+            "index": tool.index,
+            "id": tool.id,
+            "function": {
+                "name": tool.function.name,
+                "arguments": tool.function.arguments,
+            },
+        }
+        for tool in tool_calls or []
+    ]
+    choice = construct_type(
+        type_=Choice,
+        value={
+            "index": 0,
+            "delta": {
+                "content": content,
+                "tool_calls": calls or None,
+                "reasoning_content": reasoning_content,
+            },
+            "finish_reason": finish_reason,
+        },
+    )
+    assert isinstance(choice, Choice)
+    return ChatCompletionChunk.model_construct(
+        id="chat_test",
+        object="chat.completion.chunk",
+        created=0,
+        model="test-model",
+        choices=[choice],
+        usage=None,
+    )
 
-    chunk = MagicMock()
-    chunk.choices = [choice]
-    chunk.usage = None
-    return chunk
+
+def _make_context_length_bad_request() -> openai.BadRequestError:
+    response = httpx2.Response(
+        status_code=400,
+        request=httpx2.Request(
+            "POST", "https://test.api.nvidia.com/v1/chat/completions"
+        ),
+    )
+    return openai.BadRequestError(
+        "maximum context reached",
+        response=response,
+        body={"error": {"code": "context_length_exceeded"}},
+    )
 
 
-def _make_tool_calls_chunk(*, name: str, arguments: str, tool_id: str, index: int = 0):
+def _make_usage_chunk(*, prompt_tokens: int, completion_tokens: int):
+    from openai.types import CompletionUsage
+    from openai.types.chat import ChatCompletionChunk
+
+    return ChatCompletionChunk.model_construct(
+        id="chat_test",
+        object="chat.completion.chunk",
+        created=0,
+        model="test-model",
+        choices=[],
+        usage=CompletionUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        ),
+    )
+
+
+def _make_tool_calls_chunk(
+    *, name: str | None, arguments: str, tool_id: str | None, index: int = 0
+):
     """Single OpenAI-style tool_calls delta (starts a native streamed tool block)."""
     tc = MagicMock()
     tc.index = index
@@ -162,29 +268,74 @@ def _make_tool_calls_chunk(*, name: str, arguments: str, tool_id: str, index: in
 
 
 async def _collect_stream(
-    provider,
-    request,
+    provider: NvidiaNimProvider,
+    request: MessagesRequest,
     *,
     reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
 ):
     """Collect all SSE events from a stream."""
-    return [e async for e in provider.stream_response(request, reasoning=reasoning)]
+    from free_claude_code.application.response_collection import collect_response
+
+    return list(
+        await collect_response(
+            provider.stream_messages(request, reasoning=reasoning), protocol="messages"
+        )
+    )
 
 
-async def _collect_stream_error(provider, request, **kwargs) -> ExecutionFailure:
+async def _collect_stream_error(
+    provider: NvidiaNimProvider,
+    request: MessagesRequest,
+    *,
+    request_id: str | None = None,
+) -> ExecutionFailure:
     with pytest.raises(ExecutionFailure) as exc_info:
-        [e async for e in provider.stream_response(request, **kwargs)]
+        [
+            frame
+            async for e in provider.stream_messages(request, request_id=request_id)
+            for frame in e.frames
+        ]
     return exc_info.value
 
 
 async def _collect_stream_and_error(
-    provider, request, **kwargs
+    provider: NvidiaNimProvider,
+    request: MessagesRequest,
+    *,
+    request_id: str | None = None,
 ) -> tuple[list[str], ExecutionFailure]:
     events: list[str] = []
+
+    def reject(error: BaseException):
+        raise error
+
+    response = None
     with pytest.raises(ExecutionFailure) as exc_info:
-        async for event in provider.stream_response(request, **kwargs):
-            events.extend((event,))
+        response = await _first_chunk_streaming_response(
+            provider.stream_messages(request, request_id=request_id),
+            wire_api="messages",
+            headers={},
+            pre_start_error_response=reject,
+            terminal_frame=None,
+            terminal_failure_observer=None,
+        )
+        assert isinstance(response, ManagedStreamingResponse)
+        try:
+            async for event in response.body_iterator:
+                events.extend((str(event),))
+        finally:
+            await response.aclose()
     return events, exc_info.value
+
+
+def _tool_use_starts(events: list[str]) -> list[JsonObject]:
+    return [
+        object_payload(event.data["content_block"])
+        for event in parse_sse_text("".join(events))
+        if event.event == "content_block_start"
+        and object_payload(event.data.get("content_block", {})).get("type")
+        == "tool_use"
+    ]
 
 
 def _assert_no_content_deltas_after_error_text(
@@ -197,8 +348,8 @@ def _assert_no_content_deltas_after_error_text(
         if ev.event != "content_block_delta":
             continue
         delta = ev.data.get("delta", {})
-        if delta.get("type") == "text_delta" and error_substr in str(
-            delta.get("text", "")
+        if object_payload(delta).get("type") == "text_delta" and error_substr in str(
+            object_payload(delta).get("text", "")
         ):
             first_error_idx = i
             break
@@ -219,8 +370,8 @@ def _assert_error_not_in_text_deltas_after_tool(
         if ev.event != "content_block_delta":
             continue
         delta = ev.data.get("delta", {})
-        if delta.get("type") == "text_delta" and error_substr in str(
-            delta.get("text", "")
+        if object_payload(delta).get("type") == "text_delta" and error_substr in str(
+            object_payload(delta).get("text", "")
         ):
             raise AssertionError(
                 f"error leaked as text_delta after tool_use: {ev.data!r} full={blob!r}"
@@ -229,10 +380,9 @@ def _assert_error_not_in_text_deltas_after_tool(
 
 class TestStreamingExceptionHandling:
     @pytest.mark.asyncio
-    async def test_stream_normalization_failure_closes_raw_stream(self):
+    async def test_stream_normalization_failure_closes_raw_stream(self) -> None:
         provider = _make_provider()
         stream = ClosableAsyncStreamMock([])
-        retry_session = provider._admission.new_retry_session()
 
         with (
             patch.object(
@@ -242,20 +392,19 @@ class TestStreamingExceptionHandling:
                 return_value=stream,
             ),
             patch.object(
-                provider,
-                "_normalize_stream",
+                provider._behavior,
+                "normalize_stream",
                 side_effect=ValueError("invalid stream wrapper"),
             ),
-            pytest.raises(ValueError, match="invalid stream wrapper"),
         ):
-            await provider._create_stream({"messages": []}, retry_session)
+            await _collect_stream_error(provider, _make_request())
 
         assert stream.closed
 
-    """Tests for error paths during stream_response."""
+    """Tests for error paths during stream_messages."""
 
     @pytest.mark.asyncio
-    async def test_pre_start_api_error_raises_provider_error(self):
+    async def test_pre_start_api_error_raises_provider_error(self) -> None:
         """Before holdback commit, provider failures raise for API-level non-200."""
         provider = _make_provider()
         request = _make_request()
@@ -273,7 +422,44 @@ class TestStreamingExceptionHandling:
         assert "API failed" in error.message
 
     @pytest.mark.asyncio
-    async def test_read_timeout_with_empty_message_raises_fallback(self):
+    @pytest.mark.parametrize("wire_api", ["messages", "responses"])
+    async def test_context_finish_reason_is_terminal_before_output(
+        self,
+        wire_api: str,
+    ) -> None:
+        provider = _make_provider()
+        stream = AsyncStreamMock(
+            [_make_chunk(finish_reason=" Model_Context_Window_Exceeded ")]
+        )
+
+        with (
+            patch.object(
+                provider._client.chat.completions,
+                "create",
+                new_callable=AsyncMock,
+                return_value=stream,
+            ) as create,
+            pytest.raises(ExecutionFailure) as exc_info,
+        ):
+            if wire_api == "messages":
+                await _collect_stream(provider, _make_request())
+            else:
+                [
+                    frame
+                    async for event in provider.stream_responses(
+                        OpenAIResponsesRequest(model="test-model", input="hello"),
+                        request_id="req_context",
+                        response_model="public-model",
+                    )
+                    for frame in event.frames
+                ]
+
+        assert create.await_count == 1
+        assert exc_info.value.kind is FailureKind.CONTEXT_WINDOW_EXCEEDED
+        assert exc_info.value.retryable is False
+
+    @pytest.mark.asyncio
+    async def test_read_timeout_with_empty_message_raises_fallback(self) -> None:
         """ReadTimeout(TimeoutError()) should raise a non-empty timeout message."""
         provider = _make_provider()
         request = _make_request()
@@ -297,7 +483,7 @@ class TestStreamingExceptionHandling:
         assert "Request ID: req_timeout123" in error.message
 
     @pytest.mark.asyncio
-    async def test_error_after_precommit_partial_content_raises(self):
+    async def test_error_after_precommit_partial_content_raises(self) -> None:
         """Precommit partial text is discarded so the API can return non-200."""
         provider = _make_provider()
         request = _make_request()
@@ -318,8 +504,10 @@ class TestStreamingExceptionHandling:
         assert "Connection lost" in error.message
 
     @pytest.mark.asyncio
-    async def test_error_after_native_tool_call_closes_block_then_raises(self):
-        """A provider closes tool state, then leaves terminal serialization to API."""
+    async def test_error_after_native_tool_call_keeps_tool_incomplete_and_raises(
+        self,
+    ) -> None:
+        """A failure never marks an unfinished tool complete for the API."""
         provider = _make_provider()
         request = _make_request()
         tool_chunk = _make_tool_calls_chunk(
@@ -339,8 +527,8 @@ class TestStreamingExceptionHandling:
             events, error = await _collect_stream_and_error(provider, request)
         event_text = "".join(events)
         parsed = parse_sse_text(event_text)
-        assert "tool_use" in event_text
-        assert parsed[-1].event == "content_block_stop"
+        assert "tool_use" not in event_text
+        assert not any(event.event == "content_block_stop" for event in parsed)
         assert "Connection lost after tool" in error.message
         assert "Connection lost after tool" not in event_text
         assert "event: error\n" not in event_text
@@ -350,7 +538,7 @@ class TestStreamingExceptionHandling:
         )
 
     @pytest.mark.asyncio
-    async def test_empty_response_gets_space(self):
+    async def test_empty_response_gets_space(self) -> None:
         """Empty response with no text/tools gets a single space text block."""
         provider = _make_provider()
         request = _make_request()
@@ -373,7 +561,7 @@ class TestStreamingExceptionHandling:
         assert "message_stop" in event_text
 
     @pytest.mark.asyncio
-    async def test_upstream_completion_tokens_null_emits_int_usage(self):
+    async def test_upstream_completion_tokens_null_emits_int_usage(self) -> None:
         """NIM/GLM may send usage.completion_tokens=null; final SSE must not use JSON null."""
         provider = _make_provider()
         request = _make_request()
@@ -385,7 +573,7 @@ class TestStreamingExceptionHandling:
         )
         choice = SimpleNamespace(delta=delta, finish_reason="stop")
         usage = SimpleNamespace(completion_tokens=None, prompt_tokens=None)
-        chunk = SimpleNamespace(choices=[choice], usage=usage)
+        chunk = sdk_chat_chunk(SimpleNamespace(choices=[choice], usage=usage))
         stream_mock = AsyncStreamMock([chunk])
 
         with (
@@ -402,12 +590,12 @@ class TestStreamingExceptionHandling:
         delta_events = [e for e in parsed if e.event == "message_delta"]
         assert len(delta_events) == 1
         usage_out = delta_events[0].data.get("usage", {})
-        assert isinstance(usage_out.get("output_tokens"), int)
-        assert usage_out["output_tokens"] is not None
+        assert isinstance(object_payload(usage_out).get("output_tokens"), int)
+        assert object_payload(usage_out)["output_tokens"] is not None
         assert '"output_tokens": null' not in "".join(events)
 
     @pytest.mark.asyncio
-    async def test_reasoning_only_stream_emits_placeholder_text(self):
+    async def test_reasoning_only_stream_emits_placeholder_text(self) -> None:
         """When the model streams only ``reasoning_content`` (no ``content``), add text block.
 
         NIM / some templates may emit no main ``content``; a minimal text block matches
@@ -433,7 +621,7 @@ class TestStreamingExceptionHandling:
         assert "message_stop" in event_text
 
     @pytest.mark.asyncio
-    async def test_stream_with_thinking_content(self):
+    async def test_stream_with_thinking_content(self) -> None:
         """Thinking content via think tags is emitted as thinking blocks."""
         provider = _make_provider()
         request = _make_request()
@@ -458,7 +646,7 @@ class TestStreamingExceptionHandling:
         assert "answer" in event_text
 
     @pytest.mark.asyncio
-    async def test_stream_with_reasoning_content_field(self):
+    async def test_stream_with_reasoning_content_field(self) -> None:
         """reasoning_content delta field is emitted as thinking block."""
         provider = _make_provider()
         request = _make_request()
@@ -484,7 +672,9 @@ class TestStreamingExceptionHandling:
         assert "The answer" in event_text
 
     @pytest.mark.asyncio
-    async def test_stream_with_empty_reasoning_content_starts_thinking_block_only(self):
+    async def test_stream_with_empty_reasoning_content_creates_no_thinking_block(
+        self,
+    ) -> None:
         """Empty reasoning_content is stateful but must not emit visible thinking text."""
         provider = _make_provider()
         request = _make_request()
@@ -508,20 +698,138 @@ class TestStreamingExceptionHandling:
             event
             for event in parsed
             if event.event == "content_block_start"
-            and event.data["content_block"]["type"] == "thinking"
+            and object_payload(event.data["content_block"])["type"] == "thinking"
         ]
         thinking_deltas = [
             event
             for event in parsed
             if event.event == "content_block_delta"
-            and event.data["delta"]["type"] == "thinking_delta"
+            and object_payload(event.data["delta"])["type"] == "thinking_delta"
         ]
-        assert len(thinking_starts) == 1
+        assert thinking_starts == []
         assert thinking_deltas == []
         assert parsed[-1].event == "message_stop"
 
     @pytest.mark.asyncio
-    async def test_stream_with_reasoning_content_suppressed_when_disabled(self):
+    @pytest.mark.parametrize("wire", ["messages", "responses"])
+    @pytest.mark.parametrize(
+        ("deltas", "expected"),
+        [
+            pytest.param(
+                [("plan", ""), ("", "The quick"), ("", " brown fox"), ("", "")],
+                [("reasoning", "plan"), ("text", "The quick brown fox")],
+                id="empty-placeholders-after-reasoning",
+            ),
+            pytest.param(
+                [("", "The quick"), ("", " brown fox"), ("", "")],
+                [("text", "The quick brown fox")],
+                id="first-empty-reasoning-is-ignored",
+            ),
+            pytest.param(
+                [(None, "The quick"), (None, " brown fox")],
+                [("text", "The quick brown fox")],
+                id="no-reasoning-is-invented",
+            ),
+            pytest.param(
+                [("", None), ("", "first"), ("more", None), ("", "second")],
+                [
+                    ("text", "first"),
+                    ("reasoning", "more"),
+                    ("text", "second"),
+                ],
+                id="nonempty-reasoning-can-resume",
+            ),
+        ],
+    )
+    async def test_empty_reasoning_placeholders_preserve_content_blocks(
+        self,
+        wire: str,
+        deltas: list[tuple[str | None, str | None]],
+        expected: JsonValue,
+    ) -> None:
+        provider = profiled_provider(
+            "qwencloud",
+            make_provider_config(api_key="test", base_url="https://provider.invalid"),
+        )
+        chunks = [
+            _make_chunk(reasoning_content=reasoning, content=content)
+            for reasoning, content in deltas
+        ] + [_make_chunk(finish_reason="stop")]
+        try:
+
+            def side_effect_2(**kwargs: object):
+                return AsyncStreamMock(chunks)
+
+            with patch.object(
+                provider._client.chat.completions,
+                "create",
+                new_callable=AsyncMock,
+                side_effect=side_effect_2,
+            ):
+                # Empty placeholders do not create output items on either request.
+                for _ in range(2):
+                    if wire == "messages":
+                        stream = provider.stream_messages(_make_request())
+                    else:
+                        stream = provider.stream_responses(
+                            OpenAIResponsesRequest(model="test-model", input="Hello")
+                        )
+                    events = parse_sse_text(
+                        "".join(
+                            [frame async for frame in stream for frame in frame.frames]
+                        )
+                    )
+                    if wire == "messages":
+                        assert_anthropic_stream_contract(events)
+                        actual = [
+                            (
+                                "reasoning"
+                                if object_payload(start.data["content_block"])["type"]
+                                == "thinking"
+                                else object_payload(start.data["content_block"])[
+                                    "type"
+                                ],
+                                "".join(
+                                    string_payload(
+                                        object_payload(event.data["delta"]).get(
+                                            "thinking",
+                                            object_payload(event.data["delta"]).get(
+                                                "text", ""
+                                            ),
+                                        )
+                                    )
+                                    for event in events
+                                    if event.event == "content_block_delta"
+                                    and event.data["index"] == start.data["index"]
+                                ),
+                            )
+                            for start in events
+                            if start.event == "content_block_start"
+                        ]
+                    else:
+                        assert events[-1].event == "response.completed"
+                        actual = [
+                            (
+                                "text"
+                                if object_payload(item)["type"] == "message"
+                                else item["type"],
+                                "".join(
+                                    string_payload(part["text"])
+                                    for part in object_array(
+                                        object_payload(item)["content"]
+                                    )
+                                ),
+                            )
+                            for item in object_array(
+                                object_payload(events[-1].data["response"])["output"]
+                            )
+                        ]
+                    assert actual == expected
+        finally:
+            await provider.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_stream_with_reasoning_content_suppressed_when_disabled(self) -> None:
         """reasoning deltas are stripped while normal text still streams."""
         provider = _make_provider()
         request = _make_request()
@@ -548,7 +856,7 @@ class TestStreamingExceptionHandling:
         assert "The answer" in event_text
 
     @pytest.mark.asyncio
-    async def test_stream_with_upstream_405_mentions_provider_name(self):
+    async def test_stream_with_upstream_405_mentions_provider_name(self) -> None:
         """HTTP 405s are surfaced as upstream method/endpoint rejections."""
         provider = _make_provider()
         request = _make_request()
@@ -582,13 +890,13 @@ class TestStreamingExceptionHandling:
         assert "Request ID: REQ405" in stream_error.message
 
     @pytest.mark.asyncio
-    async def test_stream_with_openai_bad_request_surfaces_upstream_body(self):
+    async def test_stream_with_openai_bad_request_surfaces_upstream_body(self) -> None:
         """OpenAI SDK bodies should be raised so users can copy exact provider errors."""
         provider = _make_provider()
         request = _make_request()
-        response = httpx.Response(
+        response = httpx2.Response(
             status_code=400,
-            request=httpx.Request("POST", "https://example.com/v1/chat/completions"),
+            request=httpx2.Request("POST", "https://example.com/v1/chat/completions"),
         )
         body = {
             "error": {
@@ -611,7 +919,7 @@ class TestStreamingExceptionHandling:
             )
 
         assert "Upstream provider NIM returned HTTP 400." in stream_error.message
-        assert "Category: BadRequest" in stream_error.message
+        assert "Category: invalid_request" in stream_error.message
         assert "Thinking mode does not support this tool_choice" in stream_error.message
         assert (
             '{"error":{"type":"BadRequest","message":"Thinking mode does not support this tool_choice"}}'
@@ -620,16 +928,16 @@ class TestStreamingExceptionHandling:
         assert "Request ID: REQ_BODY" in stream_error.message
 
     @pytest.mark.asyncio
-    async def test_error_after_native_tool_call_failure_includes_body(self):
-        """Detailed failure data survives after the provider closes tool state."""
+    async def test_error_after_native_tool_call_failure_includes_body(self) -> None:
+        """Detailed failure data survives without completing an unfinished tool."""
         provider = _make_provider()
         request = _make_request()
         tool_chunk = _make_tool_calls_chunk(
             name="echo_smoke", arguments="{}", tool_id="call_body", index=0
         )
-        response = httpx.Response(
+        response = httpx2.Response(
             status_code=400,
-            request=httpx.Request("POST", "https://example.com/v1/chat/completions"),
+            request=httpx2.Request("POST", "https://example.com/v1/chat/completions"),
         )
         body = {"error": {"message": "bad after tool"}}
         error = openai.BadRequestError("Bad Request", response=response, body=body)
@@ -649,8 +957,8 @@ class TestStreamingExceptionHandling:
 
         event_text = "".join(events)
         parsed = parse_sse_text(event_text)
-        assert "tool_use" in event_text
-        assert parsed[-1].event == "content_block_stop"
+        assert "tool_use" not in event_text
+        assert not any(event.event == "content_block_stop" for event in parsed)
         assert "event: error\n" not in event_text
         assert "bad after tool" not in event_text
         assert "Request ID: REQ_TOOL_BODY" not in event_text
@@ -660,8 +968,8 @@ class TestStreamingExceptionHandling:
         _assert_error_not_in_text_deltas_after_tool(events, "bad after tool")
 
     @pytest.mark.asyncio
-    async def test_clean_eof_after_complete_tool_call_salvages_tool_use(self):
-        """A complete tool JSON payload missing finish_reason is committed as tool_use."""
+    async def test_clean_eof_does_not_promote_json_to_tool_completion(self) -> None:
+        """Valid JSON without a source finish remains an unfinished call."""
         provider = _make_provider()
         request = _make_request()
         tool_chunk = _make_tool_calls_chunk(
@@ -669,29 +977,23 @@ class TestStreamingExceptionHandling:
         )
         stream_mock = AsyncStreamMock([tool_chunk])
 
-        with patch.object(
-            provider._client.chat.completions,
-            "create",
-            new_callable=AsyncMock,
-            return_value=stream_mock,
+        with (
+            patch.object(
+                provider._client.chat.completions,
+                "create",
+                new_callable=AsyncMock,
+                return_value=stream_mock,
+            ),
+            pytest.raises(ExecutionFailure, match="without finish_reason"),
         ):
-            events = await _collect_stream(provider, request)
-
-        parsed = parse_sse_text("".join(events))
-        assert parsed[-1].event == "message_stop"
-        assert any(
-            event.event == "message_delta"
-            and event.data.get("delta", {}).get("stop_reason") == "tool_use"
-            for event in parsed
-        )
-        assert not any(event.event == "error" for event in parsed)
+            await _collect_stream(provider, request)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("finish_reason", ["tool_calls", "stop"])
-    async def test_heuristic_only_tool_stream_does_not_emit_fallback_text(
-        self, finish_reason
-    ):
-        """Text-parsed tool calls count as emitted tool output when finalizing."""
+    async def test_legacy_tool_markup_remains_visible_text(
+        self, finish_reason: str
+    ) -> None:
+        """Legacy markup cannot manufacture executable tool calls."""
         provider = _make_provider()
         request = _make_request()
         heuristic_tool = (
@@ -714,26 +1016,38 @@ class TestStreamingExceptionHandling:
             events = await _collect_stream(provider, request)
 
         parsed = parse_sse_text("".join(events))
-        assert any(
+        assert not any(
             event.event == "content_block_start"
-            and event.data.get("content_block", {}).get("type") == "tool_use"
+            and object_payload(event.data.get("content_block", {})).get("type")
+            == "tool_use"
             for event in parsed
         )
         assert not any(
             event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "text_delta"
-            and event.data.get("delta", {}).get("text") == " "
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
+            and object_payload(event.data.get("delta", {})).get("text") == " "
             for event in parsed
         )
         assert any(
             event.event == "message_delta"
-            and event.data.get("delta", {}).get("stop_reason") == "tool_use"
+            and object_payload(event.data.get("delta", {})).get("stop_reason")
+            == "end_turn"
             for event in parsed
         )
 
+        assert (
+            "".join(
+                string_payload(
+                    object_payload(event.data.get("delta", {})).get("text", "")
+                )
+                for event in parsed
+            )
+            == heuristic_tool
+        )
+
     @pytest.mark.asyncio
-    async def test_function_tag_tool_stream_becomes_one_anthropic_tool_use(self):
-        """Exact control-only function tags use the established tool lifecycle."""
+    async def test_function_tag_markup_remains_text_beside_reasoning(self) -> None:
+        """Function-looking text stays visible after reasoning parsing."""
         provider = _make_provider()
         request = _make_request(
             tools=[
@@ -776,36 +1090,43 @@ class TestStreamingExceptionHandling:
             for event in parsed
             if event.event == "content_block_start"
         ]
-        tool_starts = [block for block in starts if block["type"] == "tool_use"]
+        tool_starts = [
+            block for block in starts if object_payload(block)["type"] == "tool_use"
+        ]
         input_json = "".join(
-            event.data.get("delta", {}).get("partial_json", "")
+            string_payload(
+                object_payload(event.data.get("delta", {})).get("partial_json", "")
+            )
             for event in parsed
             if event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "input_json_delta"
+            and object_payload(event.data.get("delta", {})).get("type")
+            == "input_json_delta"
         )
         visible_text = "".join(
-            event.data.get("delta", {}).get("text", "")
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
             for event in parsed
             if event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "text_delta"
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
         )
 
-        assert [block["name"] for block in tool_starts] == ["Bash"]
-        assert json.loads(input_json) == {"command": "printf FCC_STEP_TOOL"}
-        assert visible_text == "I will invoke Bash now.\n"
+        assert tool_starts == []
+        assert input_json == ""
+        assert visible_text == raw_call.split("</think>", 1)[1]
         assert any(
             event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "thinking_delta"
+            and object_payload(event.data.get("delta", {})).get("type")
+            == "thinking_delta"
             for event in parsed
         )
         assert any(
             event.event == "message_delta"
-            and event.data.get("delta", {}).get("stop_reason") == "tool_use"
+            and object_payload(event.data.get("delta", {})).get("stop_reason")
+            == "end_turn"
             for event in parsed
         )
 
     @pytest.mark.asyncio
-    async def test_native_tool_call_disables_function_tag_recovery(self):
+    async def test_native_tool_call_disables_function_tag_recovery(self) -> None:
         """Native structured calls win and release earlier candidate text in order."""
         provider = _make_provider()
         request = _make_request(
@@ -842,23 +1163,26 @@ class TestStreamingExceptionHandling:
 
         parsed = parse_sse_text("".join(events))
         visible_text = "".join(
-            event.data.get("delta", {}).get("text", "")
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
             for event in parsed
             if event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "text_delta"
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
         )
         tool_starts = [
             event.data["content_block"]
             for event in parsed
             if event.event == "content_block_start"
-            and event.data.get("content_block", {}).get("type") == "tool_use"
+            and object_payload(event.data.get("content_block", {})).get("type")
+            == "tool_use"
         ]
 
         assert visible_text == held_text
-        assert [block["id"] for block in tool_starts] == ["call_native"]
+        assert [object_payload(block)["id"] for block in tool_starts] == ["call_native"]
 
     @pytest.mark.asyncio
-    async def test_rejected_function_tag_candidate_bypasses_legacy_heuristics(self):
+    async def test_rejected_function_tag_candidate_bypasses_legacy_heuristics(
+        self,
+    ) -> None:
         """Rejected reserved text is preserved without a second permissive parse."""
         provider = _make_provider()
         request = _make_request(
@@ -890,24 +1214,28 @@ class TestStreamingExceptionHandling:
 
         parsed = parse_sse_text("".join(events))
         visible_text = "".join(
-            event.data.get("delta", {}).get("text", "")
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
             for event in parsed
             if event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "text_delta"
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
         )
         tool_starts = [
             event
             for event in parsed
             if event.event == "content_block_start"
-            and event.data.get("content_block", {}).get("type") == "tool_use"
+            and object_payload(event.data.get("content_block", {})).get("type")
+            == "tool_use"
         ]
 
         assert visible_text == raw
         assert tool_starts == []
 
     @pytest.mark.asyncio
-    async def test_function_tag_candidate_is_reset_before_early_retry(self):
-        """An abandoned textual candidate cannot leak or duplicate after retry."""
+    @pytest.mark.parametrize("committed", [False, True])
+    async def test_literal_markup_respects_connection_commit_boundary(
+        self, committed: bool
+    ) -> None:
+        """Literal markup follows ordinary retry and continuation boundaries."""
         provider = _make_provider()
         request = _make_request(
             tools=[
@@ -922,6 +1250,8 @@ class TestStreamingExceptionHandling:
             ]
         )
         abandoned = "<tool_call>\n<function=Bash>"
+        if committed:
+            abandoned += "x" * 66000
         complete = (
             "<tool_call>\n<function=Bash>\n<parameter=command>\n"
             "printf retry\n</parameter>\n</function>\n</tool_call>"
@@ -944,24 +1274,173 @@ class TestStreamingExceptionHandling:
 
         parsed = parse_sse_text("".join(events))
         visible_text = "".join(
-            event.data.get("delta", {}).get("text", "")
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
             for event in parsed
             if event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("type") == "text_delta"
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
         )
         tool_starts = [
             event.data["content_block"]
             for event in parsed
             if event.event == "content_block_start"
-            and event.data.get("content_block", {}).get("type") == "tool_use"
+            and object_payload(event.data.get("content_block", {})).get("type")
+            == "tool_use"
         ]
 
         assert mock_create.await_count == 2
-        assert visible_text == ""
-        assert [block["name"] for block in tool_starts] == ["Bash"]
+        assert visible_text == complete
+        assert tool_starts == []
+
+        assert "tools" in mock_create.call_args_list[1].kwargs
 
     @pytest.mark.asyncio
-    async def test_precommit_retry_emits_one_unduplicated_downstream_lifecycle(self):
+    async def test_precommit_retry_discards_abandoned_tool_id_candidate(self) -> None:
+        """An ID observed only by an invisible attempt cannot leak into its replay."""
+        provider = _make_provider()
+        request = _make_request()
+        first_stream = AsyncStreamMock(
+            [
+                _make_tool_calls_chunk(
+                    name=None,
+                    arguments="",
+                    tool_id="call_abandoned",
+                )
+            ],
+            error=httpx.ReadError("early cutoff"),
+        )
+        second_stream = AsyncStreamMock(
+            [
+                _make_tool_calls_chunk(
+                    name="Bash",
+                    arguments="{}",
+                    tool_id=None,
+                ),
+                _make_chunk(finish_reason="tool_calls"),
+            ]
+        )
+
+        with patch.object(
+            provider._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            side_effect=[first_stream, second_stream],
+        ) as mock_create:
+            events = await _collect_stream(provider, request)
+
+        parsed = parse_sse_text("".join(events))
+        [start] = _tool_use_starts(events)
+        assert mock_create.await_count == 2
+        assert string_payload(start["id"]).startswith("tool_")
+        assert start["id"] != "call_abandoned"
+        assert sum(event.event == "message_start" for event in parsed) == 1
+        assert sum(event.event == "content_block_start" for event in parsed) == 1
+        assert sum(event.event == "message_delta" for event in parsed) == 1
+        assert sum(event.event == "message_stop" for event in parsed) == 1
+
+    @pytest.mark.asyncio
+    async def test_colliding_tool_id_round_trips_as_distinct_matched_pair(self) -> None:
+        """A repaired public ID stays paired when Claude replays the next turn."""
+        provider = _make_provider()
+        first_pair = [
+            {"role": "user", "content": "Run it once."},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "Bash:0",
+                        "name": "Bash",
+                        "input": {"command": "printf first"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "Bash:0",
+                        "content": "first",
+                    }
+                ],
+            },
+        ]
+        request = _make_request(
+            messages=[*first_pair, {"role": "user", "content": "Run it again."}]
+        )
+        stream = AsyncStreamMock(
+            [
+                _make_tool_calls_chunk(
+                    name="Bash",
+                    arguments='{"command":"printf second"}',
+                    tool_id="Bash:0",
+                ),
+                _make_chunk(finish_reason="tool_calls"),
+            ]
+        )
+
+        with patch.object(
+            provider._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            return_value=stream,
+        ):
+            events = await _collect_stream(provider, request)
+
+        [start] = _tool_use_starts(events)
+        public_id = start["id"]
+        assert public_id != "Bash:0"
+
+        replay = _make_request(
+            messages=[
+                *request.messages,
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": public_id,
+                            "name": "Bash",
+                            "input": {"command": "printf second"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": public_id,
+                            "content": "second",
+                        }
+                    ],
+                },
+            ]
+        )
+        body = provider._chat._build_request_body(
+            replay,
+            reasoning=DEFAULT_REASONING_POLICY,
+        )
+        assistant_ids = [
+            object_payload(array_payload(object_payload(message)["tool_calls"])[0])[
+                "id"
+            ]
+            for message in array_payload(body["messages"])
+            if object_payload(message).get("role") == "assistant"
+            and object_payload(message).get("tool_calls")
+        ]
+        result_ids = [
+            object_payload(message)["tool_call_id"]
+            for message in array_payload(body["messages"])
+            if object_payload(message).get("role") == "tool"
+        ]
+        assert assistant_ids == ["Bash:0", public_id]
+        assert result_ids == ["Bash:0", public_id]
+
+    @pytest.mark.asyncio
+    async def test_precommit_retry_emits_one_unduplicated_downstream_lifecycle(
+        self,
+    ) -> None:
         """An abandoned attempt contributes no frame to the successful replay."""
         provider = _make_provider()
         request = _make_request()
@@ -989,7 +1468,7 @@ class TestStreamingExceptionHandling:
         assert "hidden" not in event_text
         parsed = parse_sse_text(event_text)
         text_deltas = [
-            event.data.get("delta", {}).get("text", "")
+            object_payload(event.data.get("delta", {})).get("text", "")
             for event in parsed
             if event.event == "content_block_delta"
         ]
@@ -1003,7 +1482,171 @@ class TestStreamingExceptionHandling:
         assert parsed[-1].event == "message_stop"
 
     @pytest.mark.asyncio
-    async def test_precommit_retry_discards_abandoned_tool_name_fragment(self):
+    async def test_responses_precommit_retry_emits_one_unduplicated_lifecycle(
+        self,
+    ) -> None:
+        """Responses output also discards every frame from an abandoned attempt."""
+        provider = _make_provider()
+        request = OpenAIResponsesRequest(model="test-model", input="hello")
+        first_stream = AsyncStreamMock(
+            [_make_chunk(content="hidden")],
+            error=httpx.ReadError("early cutoff"),
+        )
+        second_stream = AsyncStreamMock(
+            [
+                _make_chunk(content="visible"),
+                _make_chunk(finish_reason="stop"),
+            ]
+        )
+
+        with patch.object(
+            provider._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            side_effect=[first_stream, second_stream],
+        ) as create:
+            events = await collect_response(
+                provider.stream_responses(request, response_model="public-model"),
+                protocol="responses",
+            )
+
+        event_text = "".join(events)
+        parsed = parse_sse_text(event_text)
+        event_names = [event.event for event in parsed]
+        assert create.await_count == 2
+        assert "hidden" not in event_text
+        assert "visible" in event_text
+        assert event_names.count("response.created") == 1
+        assert event_names.count("response.completed") == 1
+        assert "response.failed" not in event_names
+
+    @pytest.mark.asyncio
+    async def test_responses_cancellation_closes_upstream_without_retry(self) -> None:
+        provider = _make_provider()
+        request = OpenAIResponsesRequest(model="test-model", input="hello")
+        stream = BlockingClosableAsyncStreamMock()
+
+        with patch.object(
+            provider._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            return_value=stream,
+        ) as create:
+            task = asyncio.ensure_future(
+                anext(
+                    provider.stream_responses(
+                        request,
+                        request_id="req_responses_cancel",
+                        response_model="public-model",
+                    )
+                )
+            )
+            await asyncio.wait_for(stream.entered.wait(), timeout=1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert create.await_count == 1
+        assert stream.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_precommit_retry_discards_abandoned_parser_and_usage_state(
+        self,
+    ) -> None:
+        """A replay owns fresh parsers and terminal usage metadata."""
+        provider = _make_provider()
+        request = _make_request()
+        first_stream = AsyncStreamMock(
+            [
+                _make_usage_chunk(prompt_tokens=111, completion_tokens=222),
+                _make_chunk(content="<thi"),
+            ],
+            error=httpx.ReadError("early cutoff"),
+        )
+        second_stream = AsyncStreamMock(
+            [
+                _make_chunk(content="visible"),
+                _make_chunk(finish_reason="stop"),
+                _make_usage_chunk(prompt_tokens=7, completion_tokens=3),
+            ]
+        )
+
+        with patch.object(
+            provider._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            side_effect=[first_stream, second_stream],
+        ) as create:
+            events = await _collect_stream(provider, request)
+
+        parsed = parse_sse_text("".join(events))
+        visible_text = "".join(
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
+            for event in parsed
+            if event.event == "content_block_delta"
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
+        )
+        final_usage = next(
+            event.data["usage"] for event in parsed if event.event == "message_delta"
+        )
+
+        assert create.await_count == 2
+        assert visible_text == "visible"
+        assert final_usage == {"input_tokens": 7, "output_tokens": 3}
+        assert sum(event.event == "message_start" for event in parsed) == 1
+        assert sum(event.event == "message_delta" for event in parsed) == 1
+        assert sum(event.event == "message_stop" for event in parsed) == 1
+
+    @pytest.mark.asyncio
+    async def test_create_correction_survives_later_precommit_retry(self) -> None:
+        """A corrected request body outlives the replay-local stream state."""
+        provider = _make_provider()
+        request = _make_request()
+        response = httpx2.Response(
+            status_code=400,
+            request=httpx2.Request("POST", "https://example.com/v1/chat/completions"),
+        )
+        usage_rejection = openai.BadRequestError(
+            "stream_options is unsupported",
+            response=response,
+            body={"error": {"message": "stream_options is unsupported"}},
+        )
+        first_stream = AsyncStreamMock(
+            [_make_chunk(content="hidden")],
+            error=httpx.ReadError("early cutoff"),
+        )
+        second_stream = AsyncStreamMock(
+            [_make_chunk(content="visible"), _make_chunk(finish_reason="stop")]
+        )
+
+        with patch.object(
+            provider._client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            side_effect=[usage_rejection, first_stream, second_stream],
+        ) as create:
+            events = await _collect_stream(provider, request)
+
+        parsed = parse_sse_text("".join(events))
+        text_deltas = [
+            object_payload(event.data.get("delta", {})).get("text", "")
+            for event in parsed
+            if event.event == "content_block_delta"
+            and object_payload(event.data.get("delta", {})).get("type") == "text_delta"
+        ]
+
+        assert create.await_count == 3
+        assert create.await_args_list[0].kwargs["stream_options"] == {
+            "include_usage": True
+        }
+        assert "stream_options" not in create.await_args_list[1].kwargs
+        assert "stream_options" not in create.await_args_list[2].kwargs
+        assert text_deltas == ["visible"]
+        assert sum(event.event == "message_start" for event in parsed) == 1
+        assert sum(event.event == "message_stop" for event in parsed) == 1
+
+    @pytest.mark.asyncio
+    async def test_precommit_retry_discards_abandoned_tool_name_fragment(self) -> None:
         """A retried alias fragment cannot prefix or duplicate the successful call."""
         provider = _make_provider()
         original = "mcp__retry_tool_name__" + "x" * 70
@@ -1018,7 +1661,6 @@ class TestStreamingExceptionHandling:
                     arguments="",
                     tool_id="call_abandoned",
                 ),
-                _make_chunk(finish_reason="tool_calls"),
             ]
         )
         second_stream = AsyncStreamMock(
@@ -1046,7 +1688,8 @@ class TestStreamingExceptionHandling:
             event.data["content_block"]
             for event in parsed
             if event.event == "content_block_start"
-            and event.data.get("content_block", {}).get("type") == "tool_use"
+            and object_payload(event.data.get("content_block", {})).get("type")
+            == "tool_use"
         ]
         assert create.await_count == 2
         assert tool_starts == [
@@ -1063,12 +1706,14 @@ class TestStreamingExceptionHandling:
         assert sum(event.event == "message_stop" for event in parsed) == 1
 
     @pytest.mark.asyncio
-    async def test_primary_replay_and_continuation_share_five_attempts(self):
-        """Four replays plus continuation emit one unduplicated response."""
+    async def test_private_replacements_share_one_generation_budget(self) -> None:
+        """Private drafts are replaced within the same bounded execution."""
         provider = _make_provider()
         request = _make_request()
+        primary_attempts = PROVIDER_MAX_ATTEMPTS_DEFAULT - 1
         primary_streams = [
-            AsyncStreamMock([_make_chunk(content="hello")]) for _ in range(4)
+            AsyncStreamMock([_make_chunk(content="hello")])
+            for _ in range(primary_attempts)
         ]
         continuation = AsyncStreamMock(
             [
@@ -1077,26 +1722,29 @@ class TestStreamingExceptionHandling:
             ]
         )
 
-        with patch.object(
-            provider._client.chat.completions,
-            "create",
-            new_callable=AsyncMock,
-            side_effect=[*primary_streams, continuation],
-        ) as create:
+        with (
+            patch.object(
+                provider._client.chat.completions,
+                "create",
+                new_callable=AsyncMock,
+                side_effect=[*primary_streams, continuation],
+            ) as create,
+            patch("free_claude_code.providers.admission.trace_event") as attempt_trace,
+        ):
             events = await _collect_stream(provider, request)
 
-        assert create.await_count == UPSTREAM_TRANSIENT_TOTAL_ATTEMPTS
+        assert create.await_count == PROVIDER_MAX_ATTEMPTS_DEFAULT
         assert all(
             call.kwargs["messages"] == create.await_args_list[0].kwargs["messages"]
-            for call in create.await_args_list[:4]
+            for call in create.await_args_list[:primary_attempts]
         )
         assert (
-            create.await_args_list[4].kwargs["messages"]
-            != (create.await_args_list[0].kwargs["messages"])
+            create.await_args_list[primary_attempts].kwargs["messages"]
+            == (create.await_args_list[0].kwargs["messages"])
         )
         parsed = parse_sse_text("".join(events))
         text = "".join(
-            event.data.get("delta", {}).get("text", "")
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
             for event in parsed
             if event.event == "content_block_delta"
         )
@@ -1104,52 +1752,19 @@ class TestStreamingExceptionHandling:
         assert sum(event.event == "message_start" for event in parsed) == 1
         assert sum(event.event == "message_delta" for event in parsed) == 1
         assert sum(event.event == "message_stop" for event in parsed) == 1
-
-    @pytest.mark.asyncio
-    async def test_clean_eof_after_text_continues_with_overlap_trim(self):
-        """A truncated text stream is continued and duplicate overlap is trimmed."""
-        provider = _make_provider()
-        request = _make_request()
-        stream_mock = AsyncStreamMock([_make_chunk(content="hello wor")])
-
-        with (
-            patch.object(
-                provider._client.chat.completions,
-                "create",
-                new_callable=AsyncMock,
-                return_value=stream_mock,
-            ),
-            patch.object(
-                _OpenAIChatStreamRunner,
-                "_collect_recovery_output",
-                new_callable=AsyncMock,
-                return_value=_recovery_output(text="world"),
-            ),
-        ):
-            events = await _collect_stream(provider, request)
-
-        parsed = parse_sse_text("".join(events))
-        text_deltas = [
-            event.data.get("delta", {}).get("text", "")
-            for event in parsed
-            if event.event == "content_block_delta"
+        starts = [
+            call.kwargs
+            for call in attempt_trace.call_args_list
+            if call.kwargs.get("event") == "provider.attempt.started"
         ]
-        assert text_deltas == ["hello wor", "ld"]
-        assert "".join(text_deltas) == "hello world"
-        assert sum(event.event == "message_start" for event in parsed) == 1
-        assert sum(event.event == "content_block_start" for event in parsed) == 1
-        assert sum(event.event == "content_block_stop" for event in parsed) == 1
-        assert sum(event.event == "message_delta" for event in parsed) == 1
-        assert sum(event.event == "message_stop" for event in parsed) == 1
-        assert any(
-            event.event == "message_delta"
-            and event.data.get("delta", {}).get("stop_reason") == "end_turn"
-            for event in parsed
+        assert [row["operation_kind"] for row in starts] == (
+            [ProviderOperationKind.GENERATION.value] * primary_attempts
+            + [ProviderOperationKind.GENERATION.value]
         )
-        assert not any(event.event == "error" for event in parsed)
+        assert len({row["execution_id"] for row in starts}) == 1
 
     @pytest.mark.asyncio
-    async def test_disabled_thinking_recovery_discards_reasoning(self):
+    async def test_disabled_thinking_recovery_discards_reasoning(self) -> None:
         provider = _make_provider()
         request = _make_request()
         initial_stream = AsyncStreamMock([_make_chunk(content="hello")])
@@ -1171,235 +1786,83 @@ class TestStreamingExceptionHandling:
 
         parsed = parse_sse_text("".join(events))
         text = "".join(
-            event.data.get("delta", {}).get("text", "")
+            string_payload(object_payload(event.data.get("delta", {})).get("text", ""))
             for event in parsed
             if event.event == "content_block_delta"
         )
         assert text == "hello world"
         assert "hidden reasoning" not in "".join(events)
         assert not any(
-            event.data.get("delta", {}).get("type") == "thinking_delta"
+            object_payload(event.data.get("delta", {})).get("type") == "thinking_delta"
             for event in parsed
         )
 
     @pytest.mark.asyncio
-    async def test_recovery_collect_text_requires_finish_reason(self):
-        """Recovery collectors reject truncated OpenAI-chat continuation streams."""
-        streams = [
-            ClosableAsyncStreamMock([_make_chunk(content=f"world {index}")])
-            for index in range(UPSTREAM_TRANSIENT_TOTAL_ATTEMPTS)
-        ]
-        provider = _make_provider()
-        runner = _make_stream_runner(provider)
-        retry_session = provider._admission.new_retry_session()
-
-        with (
-            patch.object(
-                provider._client.chat.completions,
-                "create",
-                new_callable=AsyncMock,
-                side_effect=streams,
-            ) as create,
-            pytest.raises(TruncatedProviderStreamError),
-        ):
-            await runner._collect_recovery_output(
-                {"messages": []},
-                include_reasoning=True,
-                retry_session=retry_session,
-            )
-
-        assert create.await_count == UPSTREAM_TRANSIENT_TOTAL_ATTEMPTS
-        assert all(stream.closed for stream in streams)
-
-    @pytest.mark.asyncio
-    async def test_recovery_collect_text_closes_retryable_failed_streams(self):
-        """Recovery collectors close failed stream attempts before retrying."""
-        streams = [
-            ClosableAsyncStreamMock(
-                [_make_chunk(content=f"partial {index}")],
-                error=TimeoutError("recovery cutoff"),
-            )
-            for index in range(UPSTREAM_TRANSIENT_TOTAL_ATTEMPTS)
-        ]
-        provider = _make_provider()
-        runner = _make_stream_runner(provider)
-        retry_session = provider._admission.new_retry_session()
-
-        with (
-            patch.object(
-                provider._client.chat.completions,
-                "create",
-                new_callable=AsyncMock,
-                side_effect=streams,
-            ) as create,
-            pytest.raises(TimeoutError),
-        ):
-            await runner._collect_recovery_output(
-                {"messages": []},
-                include_reasoning=True,
-                retry_session=retry_session,
-            )
-
-        assert create.await_count == UPSTREAM_TRANSIENT_TOTAL_ATTEMPTS
-        assert all(stream.closed for stream in streams)
-
-    @pytest.mark.asyncio
-    async def test_recovery_collect_text_accepts_finish_reason(self):
-        """Recovery collectors return text only after the upstream terminal marker."""
-        stream = ClosableAsyncStreamMock(
+    async def test_context_exhaustion_during_recovery_remains_terminal(self) -> None:
+        """A recovery request cannot turn context exhaustion into success."""
+        original = ClosableAsyncStreamMock(
+            [_make_chunk(content="partial" + ("x" * 70_000))]
+        )
+        recovery = ClosableAsyncStreamMock(
             [
-                _make_chunk(content="world"),
-                _make_chunk(finish_reason="stop"),
+                _make_chunk(content="continued"),
+                _make_chunk(finish_reason="model_context_window_exceeded"),
             ]
         )
         provider = _make_provider()
-        runner = _make_stream_runner(provider)
-        retry_session = provider._admission.new_retry_session()
 
         with patch.object(
             provider._client.chat.completions,
             "create",
             new_callable=AsyncMock,
-            return_value=stream,
+            side_effect=[original, recovery],
         ):
-            result = await runner._collect_recovery_output(
-                {"messages": []},
-                include_reasoning=True,
-                retry_session=retry_session,
+            events, failure = await _collect_stream_and_error(
+                provider,
+                _make_request(),
             )
 
-        assert result.text == "world"
-        assert result.thinking == ""
-        assert result.tool_calls == ()
-        assert stream.closed is True
+        assert failure.kind is FailureKind.CONTEXT_WINDOW_EXCEEDED
+        assert failure.retryable is False
+        assert not any(
+            event.event == "message_stop" for event in parse_sse_text("".join(events))
+        )
+        assert original.closed is True
+        assert recovery.closed is True
 
     @pytest.mark.asyncio
-    async def test_recovery_collect_text_honors_provider_retry_classification(self):
-        """Provider semantics apply before the first recovery chunk as well."""
+    async def test_context_error_opening_continuation_remains_terminal(self) -> None:
+        """A derived continuation's SDK context error replaces the cutoff."""
+        original = ClosableAsyncStreamMock(
+            [_make_chunk(content="partial" + ("x" * 70_000))]
+        )
         provider = _make_provider()
-        runner = _make_stream_runner(provider)
-        retry_session = provider._admission.new_retry_session()
-        request = httpx.Request(
-            "POST", "https://test.api.nvidia.com/v1/chat/completions"
-        )
-        degraded = openai.BadRequestError(
-            "Bad Request",
-            response=httpx.Response(400, request=request),
-            body={
-                "status": 400,
-                "detail": (
-                    "Function id 'test-function': DEGRADED function cannot be invoked"
-                ),
-            },
-        )
-        rejected = ClosableAsyncStreamMock([], error=degraded)
-        recovered = ClosableAsyncStreamMock(
-            [
-                _make_chunk(content="world"),
-                _make_chunk(finish_reason="stop"),
-            ]
-        )
 
         with patch.object(
             provider._client.chat.completions,
             "create",
             new_callable=AsyncMock,
-            side_effect=[rejected, recovered],
+            side_effect=[
+                original,
+                _make_context_length_bad_request(),
+                _make_context_length_bad_request(),
+            ],
         ) as create:
-            result = await runner._collect_recovery_output(
-                {"messages": []},
-                include_reasoning=True,
-                retry_session=retry_session,
+            events, failure = await _collect_stream_and_error(
+                provider,
+                _make_request(),
             )
 
-        assert result.text == "world"
-        assert result.thinking == ""
-        assert result.tool_calls == ()
-        assert create.await_count == 2
-        assert rejected.closed
-        assert recovered.closed
-
-    def test_text_recovery_body_preserves_thinking_context(self):
-        """Continuation prompts include emitted thinking without provider-specific fields."""
-        body = {
-            "messages": [{"role": "user", "content": "hello"}],
-            "tools": [{"name": "Read"}],
-            "tool_choice": {"type": "auto"},
-        }
-
-        recovery_body = make_text_recovery_body(
-            body,
-            partial_text="visible answer",
-            partial_thinking="hidden reasoning",
+        assert create.await_count == 3
+        assert failure.kind is FailureKind.CONTEXT_WINDOW_EXCEEDED
+        assert failure.retryable is False
+        assert not any(
+            event.event == "message_stop" for event in parse_sse_text("".join(events))
         )
-
-        assert "tools" not in recovery_body
-        assert "tool_choice" not in recovery_body
-        assert "stream" not in recovery_body
-        assert recovery_body["messages"][-2] == {
-            "role": "assistant",
-            "content": "visible answer",
-        }
-        recovery_prompt = recovery_body["messages"][-1]
-        assert recovery_prompt["role"] == "user"
-        assert "hidden reasoning" in recovery_prompt["content"]
-        assert "reasoning_content" not in recovery_prompt
-
-    def test_tool_protocol_recovery_body_retains_tool_contract(self):
-        body = {
-            "messages": [{"role": "user", "content": "hello"}],
-            "tools": [{"type": "function", "function": {"name": "Read"}}],
-            "tool_choice": {"type": "function", "function": {"name": "Read"}},
-        }
-
-        recovery_body = make_response_recovery_body(body, "visible answer")
-
-        assert recovery_body["tools"] == body["tools"]
-        assert recovery_body["tool_choice"] == body["tool_choice"]
-        assert recovery_body["messages"][-2] == {
-            "role": "assistant",
-            "content": "visible answer",
-        }
+        assert original.closed is True
 
     @pytest.mark.asyncio
-    async def test_openai_text_recovery_passes_thinking_context(self):
-        """OpenAI-chat recovery call sites seed emitted thinking in the prompt."""
-        runner = _make_stream_runner(
-            _make_provider(), request=_make_request(), request_id="req_recovery"
-        )
-        ledger = AnthropicStreamLedger("msg_recovery", "model")
-        ledger.start_thinking_block()
-        ledger.emit_thinking_delta("hidden reasoning")
-        list(ledger.ensure_text_block())
-        ledger.emit_text_delta("visible answer")
-
-        with patch.object(
-            runner,
-            "_collect_recovery_output",
-            new_callable=AsyncMock,
-            return_value=_recovery_output(
-                text="visible answer done",
-                thinking="hidden reasoning more",
-            ),
-        ) as mock_collect:
-            retry_session = runner._provider._admission.new_retry_session()
-            events = await runner._recovery_events(
-                body={"messages": [{"role": "user", "content": "hello"}]},
-                ledger=ledger,
-                error=TimeoutError("cutoff"),
-                tool_argument_alias_buffers={},
-                output_reasoning=True,
-                retry_session=retry_session,
-            )
-
-        assert events is not None
-        assert mock_collect.await_args is not None
-        recovery_body = mock_collect.await_args.args[0]
-        assert "hidden reasoning" in recovery_body["messages"][-1]["content"]
-        assert mock_collect.await_args.kwargs["include_reasoning"] is True
-
-    @pytest.mark.asyncio
-    async def test_primary_stream_closes_when_iteration_fails(self):
+    async def test_primary_stream_closes_when_iteration_fails(self) -> None:
         """OpenAI-chat main streams close after iterator failures."""
         provider = _make_provider()
         request = _make_request()
@@ -1420,99 +1883,7 @@ class TestStreamingExceptionHandling:
         assert "provider stream failed" in error.message.lower()
 
     @pytest.mark.asyncio
-    async def test_truncated_recovery_stream_closes_block_then_raises(self):
-        """Partial recovery bytes never become success or provider-owned wire errors."""
-        provider = _make_provider()
-        request = _make_request()
-        original_text = "hello wor" + ("x" * 70_000)
-        original_stream = AsyncStreamMock([_make_chunk(content=original_text)])
-
-        with (
-            patch.object(
-                provider._client.chat.completions,
-                "create",
-                new_callable=AsyncMock,
-                return_value=original_stream,
-            ) as mock_create,
-            patch.object(
-                _OpenAIChatStreamRunner,
-                "_collect_recovery_output",
-                new_callable=AsyncMock,
-                side_effect=TruncatedProviderStreamError(
-                    "Recovery stream ended without finish_reason."
-                ),
-            ) as mock_collect,
-        ):
-            events, error = await _collect_stream_and_error(provider, request)
-
-        event_text = "".join(events)
-        assert mock_create.await_count == 1
-        assert mock_collect.await_count == 1
-        assert original_text in event_text
-        assert "world" not in event_text
-        assert "Provider stream ended without finish_reason." in error.message
-        assert "Provider stream ended without finish_reason." not in event_text
-        parsed = parse_sse_text(event_text)
-        assert parsed[-1].event == "content_block_stop"
-        assert not any(event.event == "error" for event in parsed)
-        assert not any(event.event == "message_stop" for event in parsed)
-        assert not any(
-            event.event == "content_block_delta"
-            and event.data.get("delta", {}).get("text") == "ld"
-            for event in parse_sse_text(event_text)
-        )
-
-    @pytest.mark.asyncio
-    async def test_incomplete_tool_call_repair_appends_schema_valid_suffix(self):
-        """A truncated tool JSON prefix is repaired append-only before tool_use tail."""
-        provider = _make_provider()
-        request = _make_request(
-            tools=[
-                {
-                    "name": "echo_smoke",
-                    "description": "Echo",
-                    "input_schema": {
-                        "type": "object",
-                        "properties": {"message": {"type": "string"}},
-                        "required": ["message"],
-                        "additionalProperties": False,
-                    },
-                }
-            ]
-        )
-        tool_chunk = _make_tool_calls_chunk(
-            name="echo_smoke", arguments='{"message":', tool_id="call_repair"
-        )
-        stream_mock = AsyncStreamMock([tool_chunk])
-
-        with (
-            patch.object(
-                provider._client.chat.completions,
-                "create",
-                new_callable=AsyncMock,
-                return_value=stream_mock,
-            ),
-            patch.object(
-                _OpenAIChatStreamRunner,
-                "_collect_recovery_output",
-                new_callable=AsyncMock,
-                return_value=_recovery_output(text='"ok"}'),
-            ),
-        ):
-            events = await _collect_stream(provider, request)
-
-        event_text = "".join(events)
-        parsed = parse_sse_text(event_text)
-        assert '"partial_json": "\\"ok\\"}"' in event_text
-        assert any(
-            event.event == "message_delta"
-            and event.data.get("delta", {}).get("stop_reason") == "tool_use"
-            for event in parsed
-        )
-        assert not any(event.event == "error" for event in parsed)
-
-    @pytest.mark.asyncio
-    async def test_stream_rate_limit_uses_the_execution_retry_session(self):
+    async def test_stream_rate_limit_uses_the_execution_retry_session(self) -> None:
         """A create-time 429 consumes one attempt before a successful retry."""
         provider = _make_provider()
         request = _make_request()
@@ -1546,464 +1917,16 @@ class TestStreamingExceptionHandling:
         assert "Response" in event_text
 
 
-class TestProcessToolCall:
-    """Tests for OpenAI tool-call assembly."""
-
-    def test_heuristic_tool_use_sse_marks_committed_tool_output(self):
-        """Heuristic tool blocks are emitted content, even without OpenAI tool state."""
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        ledger = AnthropicStreamLedger("msg_test", "test-model")
-        events = list(
-            iter_heuristic_tool_use_sse(
-                ledger,
-                {
-                    "id": "toolu_heuristic",
-                    "name": "Read",
-                    "input": {"path": "test.py"},
-                },
-            )
-        )
-
-        event_text = "".join(events)
-        assert "tool_use" in event_text
-        assert ledger.has_emitted_tool_block()
-        assert has_committed_sse_output(ledger)
-
-    def test_tool_call_with_id(self):
-        """Tool call with id starts a tool block."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc = {
-            "index": 0,
-            "id": "call_123",
-            "function": {"name": "search", "arguments": '{"q": "test"}'},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        event_text = "".join(events)
-        assert "tool_use" in event_text
-        assert "search" in event_text
-        assert "call_123" in event_text
-
-    def test_structured_tool_call_restores_portable_wire_alias(self):
-        """A wire alias never escapes in the Anthropic tool block."""
-        provider = _make_provider()
-        original = "mcp__portable_output__" + "x" * 70
-        request = _make_request(
-            tools=[{"name": original, "input_schema": {"type": "object"}}]
-        )
-        codec = OpenAIToolNameCodec.from_request(request)
-        alias = codec.encode(original)
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-
-        events = list(
-            _make_tool_assembler(provider).process_tool_call(
-                {
-                    "index": 0,
-                    "id": "call_alias",
-                    "function": {"name": alias, "arguments": "{}"},
-                },
-                sse,
-                tool_names=codec,
-                tool_name_buffers={},
-            )
-        )
-
-        event_text = "".join(events)
-        assert original in event_text
-        assert alias not in event_text
-        assert (
-            sum(
-                event.event == "content_block_start"
-                for event in parse_sse_text(event_text)
-            )
-            == 1
-        )
-
-    def test_tool_name_restores_before_nim_argument_alias_lookup(self):
-        """Generic name decoding composes with original-name NIM arg metadata."""
-        provider = _make_provider()
-        original = "mcp__nim_argument_composition__" + "x" * 70
-        request = _make_request(
-            tools=[
-                {
-                    "name": original,
-                    "input_schema": {
-                        "type": "object",
-                        "properties": {"type": {"type": "string"}},
-                        "required": ["type"],
-                    },
-                }
-            ]
-        )
-        codec = OpenAIToolNameCodec.from_request(request)
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-
-        events = list(
-            _make_tool_assembler(provider).process_tool_call(
-                {
-                    "index": 0,
-                    "id": "call_composed",
-                    "function": {
-                        "name": codec.encode(original),
-                        "arguments": '{"_fcc_arg_type":"file"}',
-                    },
-                },
-                sse,
-                tool_names=codec,
-                tool_name_buffers={},
-                tool_argument_aliases={original: {"_fcc_arg_type": "type"}},
-                tool_argument_alias_buffers={},
-            )
-        )
-
-        parsed = parse_sse_text("".join(events))
-        start = next(
-            event.data["content_block"]
-            for event in parsed
-            if event.event == "content_block_start"
-        )
-        argument_delta = next(
-            event.data["delta"]["partial_json"]
-            for event in parsed
-            if event.event == "content_block_delta"
-        )
-        assert start["name"] == original
-        assert json.loads(argument_delta) == {"type": "file"}
-
-    def test_fragmented_wire_alias_starts_one_original_tool_block(self):
-        """A split alias is held until the exact request alias is complete."""
-        provider = _make_provider()
-        original = "mcp__fragmented_output__" + "x" * 70
-        request = _make_request(
-            tools=[{"name": original, "input_schema": {"type": "object"}}]
-        )
-        codec = OpenAIToolNameCodec.from_request(request)
-        alias = codec.encode(original)
-        split = len(alias) // 2
-        buffers: dict[int, str] = {}
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        assembler = _make_tool_assembler(provider)
-
-        first = list(
-            assembler.process_tool_call(
-                {
-                    "index": 0,
-                    "id": "call_split_alias",
-                    "function": {"name": alias[:split], "arguments": ""},
-                },
-                sse,
-                tool_names=codec,
-                tool_name_buffers=buffers,
-            )
-        )
-        second = list(
-            assembler.process_tool_call(
-                {
-                    "index": 0,
-                    "id": None,
-                    "function": {"name": alias[split:], "arguments": "{}"},
-                },
-                sse,
-                tool_names=codec,
-                tool_name_buffers=buffers,
-            )
-        )
-
-        assert first == []
-        event_text = "".join(second)
-        assert original in event_text
-        assert alias not in event_text
-        assert (
-            sum(
-                event.event == "content_block_start"
-                for event in parse_sse_text(event_text)
-            )
-            == 1
-        )
-        assert buffers == {}
-
-    def test_valid_name_that_prefixes_alias_is_resolved_on_flush(self):
-        """An ambiguous valid name is delayed, not mistaken for an alias fragment."""
-        provider = _make_provider()
-        original = "tool"
-        long_name = "tool." + "x" * 70
-        request = _make_request(
-            tools=[
-                {"name": original, "input_schema": {"type": "object"}},
-                {"name": long_name, "input_schema": {"type": "object"}},
-            ]
-        )
-        codec = OpenAIToolNameCodec.from_request(request)
-        assert codec.is_alias_prefix(original)
-        buffers: dict[int, str] = {}
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        assembler = _make_tool_assembler(provider)
-
-        initial = list(
-            assembler.process_tool_call(
-                {
-                    "index": 0,
-                    "id": "call_valid",
-                    "function": {"name": original, "arguments": "{}"},
-                },
-                sse,
-                tool_names=codec,
-                tool_name_buffers=buffers,
-            )
-        )
-        flushed = list(
-            assembler.flush_tool_name_buffers(
-                sse,
-                tool_names=codec,
-                tool_name_buffers=buffers,
-                tool_argument_aliases={},
-                tool_argument_alias_buffers={},
-            )
-        )
-
-        assert initial == []
-        assert original in "".join(flushed)
-        assert buffers == {}
-
-    def test_buffered_collector_decodes_before_schema_validation(self):
-        """Recovery validates the original tool identity, not its wire alias."""
-        original = "mcp__recovery_output__" + "x" * 70
-        request = _make_request(
-            tools=[{"name": original, "input_schema": {"type": "object"}}]
-        )
-        codec = OpenAIToolNameCodec.from_request(request)
-        collector = OpenAIToolCallCollector()
-        collector.add(
-            SimpleNamespace(
-                index=0,
-                id="call_recovered",
-                function=SimpleNamespace(name=codec.encode(original), arguments="{}"),
-            )
-        )
-
-        calls = collector.completed_calls(request, tool_names=codec)
-
-        assert calls is not None
-        assert calls[0]["function"]["name"] == original
-
-    def test_heuristic_tool_call_restores_original_name(self):
-        """Complete heuristic calls share the same outbound name contract."""
-        original = "mcp__heuristic_output__" + "x" * 70
-        request = _make_request(
-            tools=[{"name": original, "input_schema": {"type": "object"}}]
-        )
-        codec = OpenAIToolNameCodec.from_request(request)
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-
-        events = list(
-            iter_heuristic_tool_use_sse(
-                sse,
-                {
-                    "id": "call_heuristic",
-                    "name": codec.encode(original),
-                    "input": {},
-                },
-                tool_names=codec,
-            )
-        )
-
-        event_text = "".join(events)
-        assert original in event_text
-        assert codec.encode(original) not in event_text
-
-    def test_tool_call_id_arrives_before_name_still_emits_id_and_name(self):
-        """Split-stream tool: id (no name) then name then args; id preserved on start."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        t1 = {
-            "index": 0,
-            "id": "call_split",
-            "function": {"name": None, "arguments": ""},
-        }
-        t2 = {
-            "index": 0,
-            "id": "call_split",
-            "function": {"name": "Grep", "arguments": ""},
-        }
-        t3 = {
-            "index": 0,
-            "id": "call_split",
-            "function": {"name": None, "arguments": "{}"},
-        }
-        b1 = "".join(_make_tool_assembler(provider).process_tool_call(t1, sse))
-        b2 = "".join(_make_tool_assembler(provider).process_tool_call(t2, sse))
-        b3 = "".join(_make_tool_assembler(provider).process_tool_call(t3, sse))
-        combined = b1 + b2 + b3
-        assert "call_split" in combined
-        assert "Grep" in combined
-        assert b1 == ""
-
-    def test_tool_call_arguments_buffered_until_name(self):
-        """Argument deltas before tool name are emitted after the block starts."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        t1 = {
-            "index": 0,
-            "id": "call_buf",
-            "function": {"name": None, "arguments": '{"x":'},
-        }
-        t2 = {
-            "index": 0,
-            "id": "call_buf",
-            "function": {"name": "Read", "arguments": "1}"},
-        }
-        b1 = "".join(_make_tool_assembler(provider).process_tool_call(t1, sse))
-        b2 = "".join(_make_tool_assembler(provider).process_tool_call(t2, sse))
-        assert b1 == ""
-        combined = b2
-        assert "Read" in combined
-        assert "call_buf" in combined
-        assert '{"x":' in combined or "partial_json" in combined
-
-    def test_tool_call_without_id_generates_uuid(self):
-        """Tool call without id generates a uuid-based id."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc = {
-            "index": 0,
-            "id": None,
-            "function": {"name": "test", "arguments": "{}"},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        event_text = "".join(events)
-        assert "tool_" in event_text
-
-    def test_task_tool_forces_background_false(self):
-        """Task tool with run_in_background=true is forced to false."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        args = json.dumps({"run_in_background": True, "prompt": "test"})
-        tc = {
-            "index": 0,
-            "id": "call_task",
-            "function": {"name": "Task", "arguments": args},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        event_text = "".join(events)
-        # The intercepted args should have run_in_background=false
-        assert "false" in event_text.lower()
-
-    def test_task_tool_chunked_args_forces_background_false(self):
-        """Chunked Task args are buffered until valid JSON, then forced to false."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc1 = {
-            "index": 0,
-            "id": "call_task_chunked",
-            "function": {"name": "Task", "arguments": '{"run_in_background": true,'},
-        }
-        tc2 = {
-            "index": 0,
-            "id": "call_task_chunked",
-            "function": {"name": None, "arguments": ' "prompt": "test"}'},
-        }
-
-        events1 = list(_make_tool_assembler(provider).process_tool_call(tc1, sse))
-        assert len(events1) > 0
-        assert "false" not in "".join(events1).lower()
-
-        events2 = list(_make_tool_assembler(provider).process_tool_call(tc2, sse))
-        event_text = "".join(events1 + events2)
-        assert "false" in event_text.lower()
-
-    def test_task_tool_invalid_json_logs_warning_on_flush(self, caplog):
-        """Invalid JSON args for Task tool emits {} on flush and logs a warning."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc = {
-            "index": 0,
-            "id": "call_task2",
-            "function": {"name": "Task", "arguments": "not json"},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        assert len(events) > 0
-
-        with caplog.at_level("WARNING"):
-            flushed = list(_make_tool_assembler(provider).flush_task_arg_buffers(sse))
-        assert len(flushed) > 0
-        assert "{}" in "".join(flushed)
-        assert any("Task args invalid JSON" in r.message for r in caplog.records)
-
-    def test_negative_tool_index_fallback(self):
-        """tc_index < 0 uses len(tool_indices) as fallback."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc = {
-            "index": -1,
-            "id": "call_neg",
-            "function": {"name": "test", "arguments": "{}"},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        # Should not crash, should still emit events
-        assert len(events) > 0
-
-    def test_none_tool_index_defaults_to_zero(self):
-        """Gemini may stream tool_call deltas with a null index."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc = {
-            "index": None,
-            "id": "call_none",
-            "function": {"name": "test", "arguments": "{}"},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        event_text = "".join(events)
-
-        assert "tool_use" in event_text
-        assert "call_none" in event_text
-
-    def test_tool_args_emitted_as_delta(self):
-        """Arguments are emitted as input_json_delta events."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc = {
-            "index": 0,
-            "id": "call_args",
-            "function": {"name": "grep", "arguments": '{"pattern": "test"}'},
-        }
-        events = list(_make_tool_assembler(provider).process_tool_call(tc, sse))
-        event_text = "".join(events)
-        assert "input_json_delta" in event_text
-
-
 class TestStreamChunkEdgeCases:
     """Tests for edge cases in stream chunk handling."""
 
     @pytest.mark.asyncio
-    async def test_stream_chunk_with_empty_choices_skipped(self):
+    async def test_stream_chunk_with_empty_choices_skipped(self) -> None:
         """Chunk with choices=[] is skipped without crashing."""
         provider = _make_provider()
         request = _make_request()
 
-        empty_choices_chunk = MagicMock()
-        empty_choices_chunk.choices = []
-        empty_choices_chunk.usage = None
+        empty_choices_chunk = _make_chunk().model_copy(update={"choices": []})
 
         finish_chunk = _make_chunk(finish_reason="stop")
         stream_mock = AsyncStreamMock([empty_choices_chunk, finish_chunk])
@@ -2023,17 +1946,14 @@ class TestStreamChunkEdgeCases:
         assert "message_stop" in event_text
 
     @pytest.mark.asyncio
-    async def test_stream_chunk_with_none_delta_handled(self):
+    async def test_stream_chunk_with_none_delta_handled(self) -> None:
         """Chunk with choice.delta=None is handled defensively."""
         provider = _make_provider()
         request = _make_request()
 
-        none_delta_chunk = MagicMock()
-        none_delta_chunk.usage = None
-        choice = MagicMock()
-        choice.delta = None
-        choice.finish_reason = None
-        none_delta_chunk.choices = [choice]
+        chunk = _make_chunk()
+        choice = chunk.choices[0].model_copy(update={"delta": None})
+        none_delta_chunk = chunk.model_copy(update={"choices": [choice]})
 
         finish_chunk = _make_chunk(finish_reason="stop")
         stream_mock = AsyncStreamMock([none_delta_chunk, finish_chunk])
@@ -2053,7 +1973,7 @@ class TestStreamChunkEdgeCases:
         assert "message_stop" in event_text
 
     @pytest.mark.asyncio
-    async def test_stream_generator_cleanup_on_exception(self):
+    async def test_stream_generator_cleanup_on_exception(self) -> None:
         """When stream raises mid-iteration, message_stop still emitted."""
         provider = _make_provider()
         request = _make_request()
@@ -2074,31 +1994,6 @@ class TestStreamChunkEdgeCases:
             error = await _collect_stream_error(provider, request)
 
         assert "Connection reset" in error.message
-
-    def test_stream_malformed_tool_args_chunked(self):
-        """Chunked tool args that never form valid JSON are flushed with {}."""
-        provider = _make_provider()
-        from free_claude_code.core.anthropic import AnthropicStreamLedger
-
-        sse = AnthropicStreamLedger("msg_test", "test-model")
-        tc1 = {
-            "index": 0,
-            "id": "call_malformed",
-            "function": {"name": "Task", "arguments": '{"broken":'},
-        }
-        tc2 = {
-            "index": 0,
-            "id": "call_malformed",
-            "function": {"name": None, "arguments": " never valid }"},
-        }
-
-        events1 = list(_make_tool_assembler(provider).process_tool_call(tc1, sse))
-        events2 = list(_make_tool_assembler(provider).process_tool_call(tc2, sse))
-        flushed = list(_make_tool_assembler(provider).flush_task_arg_buffers(sse))
-
-        event_text = "".join(events1 + events2 + flushed)
-        assert "tool_use" in event_text
-        assert "{}" in event_text
 
 
 @pytest.mark.asyncio

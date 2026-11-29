@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from free_claude_code.cli.claude_env import build_claude_proxy_env
+from free_claude_code.harnesses.claude import build_claude_proxy_env
 from smoke.lib.child_process import run_captured_text
 from smoke.lib.config import ProviderModel, SmokeConfig, redacted
 from smoke.lib.outcomes import is_upstream_unavailable_text
@@ -286,9 +286,6 @@ def classify_probe(
         return "skipped", "missing_env"
     if run.timed_out:
         return "failed", "probe_timeout"
-    if requires_agent and not _tool_catalog_has(log_delta, "Agent"):
-        return "failed", "harness_bug"
-
     marker_ok = not marker or marker in combined
     tool_ok = not requires_tool_result or '"tool_result"' in combined
     agent_ok = not requires_agent or (

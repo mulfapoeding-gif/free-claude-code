@@ -5,6 +5,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import override
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PACKAGE_ROOT = _REPO_ROOT / "src" / "free_claude_code"
@@ -17,19 +18,28 @@ ALLOWED_PACKAGE_DEPENDENCIES: dict[str, set[str]] = {
     "messaging": {"core"},
     "providers": {"application", "config", "core"},
     "api": {"application", "config", "core"},
-    "cli": {"config", "core"},
+    "harnesses": {"application", "config", "core"},
+    "cli": {"application", "config", "core", "harnesses"},
     "runtime": {
         "api",
         "application",
         "cli",
         "config",
         "core",
+        "harnesses",
         "messaging",
         "providers",
     },
 }
 
 IMPORT_EXCEPTIONS: dict[tuple[str, str], str] = {
+    (
+        "free_claude_code.cli.doctor",
+        "free_claude_code.runtime.diagnostics",
+    ): (
+        "Owner: installed diagnostic command. "
+        "Reason: read-only report composition owns provider and harness inspection."
+    ),
     (
         "free_claude_code.cli.commands",
         "free_claude_code.runtime.bootstrap",
@@ -40,12 +50,19 @@ IMPORT_EXCEPTIONS: dict[tuple[str, str], str] = {
 }
 
 FACADE_ONLY_BOUNDARIES = {
+    "free_claude_code.application.model_fallback",
     "free_claude_code.core.openai_responses",
+    "free_claude_code.messaging.delivery_failures",
     "free_claude_code.messaging.trees",
+    "free_claude_code.providers.attempt_loop",
+    "free_claude_code.providers.failure_classification",
     "free_claude_code.providers.openai_chat",
+    "free_claude_code.providers.recovery_policy",
+    "free_claude_code.providers.request_correction",
+    "free_claude_code.providers.stream_failure_resolution",
 }
 
-OPTIONAL_IMPORT_OWNERS = {
+DEFERRED_IMPORT_OWNERS = {
     "librosa": "free_claude_code.messaging.transcription",
     "torch": "free_claude_code.messaging.transcription",
     "transformers": "free_claude_code.messaging.transcription",
@@ -81,10 +98,12 @@ class _ImportVisitor(ast.NodeVisitor):
         self._function_depth = 0
         self.records: list[ImportRecord] = []
 
+    @override
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             self._record(alias.name, node.lineno)
 
+    @override
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         base = _resolve_import_from_base(
             importer=self._importer,
@@ -99,9 +118,11 @@ class _ImportVisitor(ast.NodeVisitor):
             imported = candidate if candidate in self._modules else base
             self._record(imported, node.lineno)
 
+    @override
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
 
+    @override
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_function(node)
 
@@ -120,6 +141,236 @@ class _ImportVisitor(ast.NodeVisitor):
                 inside_function=self._function_depth > 0,
             )
         )
+
+
+def test_api_configuration_access_goes_through_runtime() -> None:
+    storage_modules = {
+        "free_claude_code.config.loader",
+        "free_claude_code.config.env_files",
+        "free_claude_code.config.env_migrations",
+    }
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if record.importer.startswith("free_claude_code.api.")
+        and record.imported in storage_modules
+    ]
+    assert not offenders, (
+        "API config I/O belongs behind the async runtime port:\n" + "\n".join(offenders)
+    )
+
+
+def test_request_endpoint_has_no_client_or_transport_binding() -> None:
+    owners = {f"{_PACKAGE_NAME}.providers.endpoint"}
+    forbidden = (
+        "openai",
+        "httpx",
+        "httpx2",
+        f"{_PACKAGE_NAME}.providers.openai_client",
+        f"{_PACKAGE_NAME}.providers.openai_chat",
+        f"{_PACKAGE_NAME}.providers.openai_responses",
+        f"{_PACKAGE_NAME}.providers.anthropic_messages",
+    )
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if record.importer in owners
+        and any(
+            record.imported == prefix or record.imported.startswith(f"{prefix}.")
+            for prefix in forbidden
+        )
+    ]
+    assert not offenders, "Request endpoint depends on an adapter:\n" + "\n".join(
+        offenders
+    )
+
+
+def test_failure_classification_is_pure() -> None:
+    owner = f"{_PACKAGE_NAME}.providers.failure_classification"
+    forbidden = (
+        "asyncio",
+        "datetime",
+        "logging",
+        "loguru",
+        "random",
+        "time",
+        f"{_PACKAGE_NAME}.core.trace",
+        f"{_PACKAGE_NAME}.providers.admission",
+        f"{_PACKAGE_NAME}.providers.failure_reporting",
+        f"{_PACKAGE_NAME}.providers.http",
+    )
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if (record.importer == owner or record.importer.startswith(f"{owner}."))
+        and any(
+            record.imported == prefix or record.imported.startswith(f"{prefix}.")
+            for prefix in forbidden
+        )
+    ]
+    assert not offenders, (
+        "Failure classification must not log, sleep, read clocks, or own recovery:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_stream_failure_resolution_is_pure() -> None:
+    owner = f"{_PACKAGE_NAME}.providers.stream_failure_resolution"
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if (record.importer == owner or record.importer.startswith(f"{owner}."))
+        and record.imported.split(".")[0] != "enum"
+        and not record.imported.startswith(f"{owner}.")
+    ]
+    assert not offenders, (
+        "Stream failure resolution must depend on nothing but its inputs:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_request_correction_decides_without_effects() -> None:
+    owner = f"{_PACKAGE_NAME}.providers.request_correction"
+    forbidden = (
+        "logging",
+        "loguru",
+        f"{_PACKAGE_NAME}.core.trace",
+        f"{_PACKAGE_NAME}.providers.admission",
+        f"{_PACKAGE_NAME}.providers.history_negotiation",
+        f"{_PACKAGE_NAME}.providers.http",
+    )
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if (record.importer == owner or record.importer.startswith(f"{owner}."))
+        and any(
+            record.imported == prefix or record.imported.startswith(f"{prefix}.")
+            for prefix in forbidden
+        )
+    ]
+    assert not offenders, (
+        "Request correction must return lessons, not log or teach memories:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_model_fallback_decision_is_pure() -> None:
+    owner = f"{_PACKAGE_NAME}.application.model_fallback.decision"
+    allowed = {"collections", "dataclasses", f"{_PACKAGE_NAME}.core.stream_recovery"}
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if record.importer == owner
+        and not any(
+            record.imported == prefix or record.imported.startswith(f"{prefix}.")
+            for prefix in allowed
+        )
+    ]
+    assert not offenders, (
+        "Model fallback decisions must depend on nothing but recovery evidence:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_recovery_policy_is_pure() -> None:
+    owner = f"{_PACKAGE_NAME}.providers.recovery_policy"
+    # datetime and email.utils parse HTTP-date hints; the caller passes "now".
+    allowed = {"dataclasses", "datetime", "email.utils", "math", owner}
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if (record.importer == owner or record.importer.startswith(f"{owner}."))
+        and not any(
+            record.imported == prefix or record.imported.startswith(f"{prefix}.")
+            for prefix in allowed
+        )
+    ]
+    clock_reads = {"now", "today", "utcnow"}
+    for path in (_PACKAGE_ROOT / "providers" / "recovery_policy").glob("*.py"):
+        offenders.extend(
+            f"{path.name}:{node.lineno}: reads the clock"
+            for node in ast.walk(ast.parse(path.read_text()))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in clock_reads
+        )
+    assert not offenders, (
+        "Recovery policy must take its clock and jitter as arguments:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_delivery_failures_is_pure() -> None:
+    owner = f"{_PACKAGE_NAME}.messaging.delivery_failures"
+    allowed = {"dataclasses", "enum", owner}
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if (record.importer == owner or record.importer.startswith(f"{owner}."))
+        and not any(
+            record.imported == prefix or record.imported.startswith(f"{prefix}.")
+            for prefix in allowed
+        )
+    ]
+    assert not offenders, (
+        "Delivery failure rules must not reach a platform, the loop or a clock:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_shared_harness_setup_has_no_terminal_owner() -> None:
+    former_paths = {
+        "cli/environment.py",
+        "cli/claude_env.py",
+        "cli/vscode.py",
+        "cli/codex_integration.py",
+        "cli/config_file.py",
+        "cli/launchers/resources.py",
+        "cli/launchers/model_catalog.py",
+        "cli/launchers/codex_model_catalog.py",
+    }
+    former_modules = {
+        f"{_PACKAGE_NAME}.{path.removesuffix('.py').replace('/', '.')}"
+        for path in former_paths
+    }
+    callers = {
+        f"{_PACKAGE_NAME}.runtime.codex_app_server",
+        f"{_PACKAGE_NAME}.runtime.codex_catalog",
+    }
+    records = _scan_imports(_PACKAGE_ROOT, known_modules=former_modules)
+    offenders = [
+        record.describe()
+        for record in records
+        if record.imported in former_modules
+        or (
+            record.importer in callers
+            and record.imported.startswith(f"{_PACKAGE_NAME}.cli.launchers")
+        )
+    ]
+    remaining = sorted(path for path in former_paths if (_PACKAGE_ROOT / path).exists())
+    assert not offenders and not remaining, "\n".join(offenders + remaining)
+
+
+def test_native_model_catalog_has_no_http_formatter_or_decoder_dependency() -> None:
+    callers = {
+        f"{_PACKAGE_NAME}.runtime.codex_app_server",
+        f"{_PACKAGE_NAME}.runtime.codex_catalog",
+        f"{_PACKAGE_NAME}.harnesses.codex_model_catalog",
+        f"{_PACKAGE_NAME}.harnesses.vscode_chat_integration",
+        f"{_PACKAGE_NAME}.harnesses.model_policy",
+    }
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if record.importer in callers
+        and record.imported.startswith(
+            (f"{_PACKAGE_NAME}.api.", f"{_PACKAGE_NAME}.cli.launchers.")
+        )
+    ]
+    assert not offenders, (
+        "Native catalog policy belongs outside HTTP adapters:\n" + "\n".join(offenders)
+    )
+    assert not (_PACKAGE_ROOT / "harnesses/model_catalog.py").exists()
 
 
 def test_package_dependencies_follow_declarative_policy() -> None:
@@ -230,7 +481,6 @@ def test_cli_local_http_transport_has_one_owner() -> None:
     cli_root = _PACKAGE_ROOT / "cli"
     owner = cli_root / "local_http.py"
     owned_urllib_names = {"ProxyHandler", "build_opener", "urlopen"}
-    owned_environment_keys = {"NO_PROXY", "no_proxy"}
     offenders: list[str] = []
 
     for path in cli_root.rglob("*.py"):
@@ -245,9 +495,23 @@ def test_cli_local_http_transport_has_one_owner() -> None:
                     for alias in node.names
                     if alias.name in owned_urllib_names
                 )
-            if isinstance(node, ast.Constant) and node.value in owned_environment_keys:
-                offenders.append(f"{relative_path}:{node.lineno}: {node.value}")
+    assert sorted(offenders) == []
 
+
+def test_child_proxy_environment_has_one_owner() -> None:
+    owner = _PACKAGE_ROOT / "harnesses" / "environment.py"
+    offenders: list[str] = []
+    for root in (_PACKAGE_ROOT / "cli", _PACKAGE_ROOT / "harnesses"):
+        for path in root.rglob("*.py"):
+            if path == owner:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            offenders.extend(
+                f"{path.relative_to(_REPO_ROOT).as_posix()}:{node.lineno}: {node.value}"
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Constant)
+                and node.value in {"NO_PROXY", "no_proxy"}
+            )
     assert sorted(offenders) == []
 
 
@@ -500,6 +764,25 @@ def test_core_does_not_import_provider_transport_sdks() -> None:
     assert sorted(offenders) == []
 
 
+def test_web_tool_workflow_has_no_http_adapter_owner() -> None:
+    former_owner = "free_claude_code.api.web_tools"
+    application_owner = "free_claude_code.application.web_tools"
+    forbidden_clients = {"aiohttp", "httpx", "requests", "socket"}
+    offenders = [
+        record.describe()
+        for record in _scan_imports(_PACKAGE_ROOT)
+        if record.imported.startswith(former_owner)
+        or (
+            record.importer.startswith(application_owner)
+            and record.imported.split(".", 1)[0] in forbidden_clients
+        )
+    ]
+    remaining = list((_PACKAGE_ROOT / "api" / "web_tools").glob("*.py"))
+    assert not offenders and not remaining, "\n".join(
+        [*offenders, *(str(path.relative_to(_REPO_ROOT)) for path in remaining)]
+    )
+
+
 def test_providers_do_not_own_wire_error_type_literals() -> None:
     wire_types = {
         "api_error",
@@ -525,24 +808,24 @@ def test_providers_do_not_own_wire_error_type_literals() -> None:
     assert sorted(offenders) == []
 
 
-def test_optional_dependencies_have_one_lazy_owner() -> None:
+def test_transcription_dependencies_have_one_lazy_owner() -> None:
     seen: set[str] = set()
     offenders: list[str] = []
     for record in _scan_imports(_PACKAGE_ROOT):
         dependency = record.imported.split(".", 1)[0]
-        owner = OPTIONAL_IMPORT_OWNERS.get(dependency)
+        owner = DEFERRED_IMPORT_OWNERS.get(dependency)
         if owner is None:
             continue
         seen.add(dependency)
         if record.importer != owner or not record.inside_function:
             offenders.append(record.describe())
 
-    assert seen == set(OPTIONAL_IMPORT_OWNERS)
+    assert seen == set(DEFERRED_IMPORT_OWNERS)
     assert sorted(offenders) == []
 
 
-def test_runtime_imports_without_optional_voice_dependencies() -> None:
-    blocked = sorted(OPTIONAL_IMPORT_OWNERS)
+def test_runtime_imports_without_loading_transcription_dependencies() -> None:
+    blocked = sorted(DEFERRED_IMPORT_OWNERS)
     script = "\n".join(
         (
             "import importlib.abc",
@@ -619,9 +902,11 @@ def _module_name(package_root: Path, path: Path) -> str:
     return ".".join((package_root.name, *module_parts))
 
 
-def _scan_imports(package_root: Path) -> list[ImportRecord]:
+def _scan_imports(
+    package_root: Path, *, known_modules: set[str] | None = None
+) -> list[ImportRecord]:
     module_paths = _module_paths(package_root)
-    modules = set(module_paths)
+    modules = set(module_paths) | (known_modules or set())
     records: list[ImportRecord] = []
     for importer, path in sorted(module_paths.items()):
         visitor = _ImportVisitor(

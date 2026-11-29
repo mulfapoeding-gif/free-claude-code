@@ -1,40 +1,85 @@
 """Application-owned provider execution contracts."""
 
 import asyncio
-from collections.abc import AsyncIterator
-from unittest.mock import MagicMock, patch
+from collections.abc import AsyncIterator, Callable, Mapping
+from typing import override
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from free_claude_code.application.errors import InvalidRequestError
 from free_claude_code.application.execution import ProviderExecutor
+from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.application.routing import (
+    ProviderModelCandidate,
     ProviderModelTarget,
     ResolvedModelRoute,
+    RoutedChatRequest,
+    RoutedGeminiRequest,
     RoutedMessagesRequest,
+    RoutedResponsesRequest,
 )
 from free_claude_code.config.reasoning import ReasoningPreference
 from free_claude_code.core.anthropic.models import Message, MessagesRequest
+from free_claude_code.core.anthropic.passthrough import NativeMessagesRequest
 from free_claude_code.core.async_iterators import AsyncCloseable
+from free_claude_code.core.chat_completions.request import ChatRequest
 from free_claude_code.core.failures import ExecutionFailure, FailureKind
-from free_claude_code.core.reasoning import ReasoningPolicy
+from free_claude_code.core.gemini import GeminiRequest
+from free_claude_code.core.openai_responses import OpenAIResponsesRequest
+from free_claude_code.core.reasoning import ReasoningCapability, ReasoningPolicy
+from free_claude_code.core.stream_delivery import current_stream_delivery
+from free_claude_code.core.stream_output import StreamOutput
+from free_claude_code.core.stream_recovery import ContinuationSeed
+from tests.assertions import record_extra, require_exception_info
 
 
 class FakeProvider:
     def __init__(self) -> None:
-        self.preflight_calls: list[tuple[MessagesRequest, ReasoningPolicy]] = []
         self.stream_calls: list[dict[str, object]] = []
         self.stream_close_calls = 0
 
-    def preflight_stream(
+    def stream_chat(
         self,
-        request: MessagesRequest,
+        request: ChatRequest,
         *,
+        input_tokens: int,
+        request_id: str,
+        response_model: str,
         reasoning: ReasoningPolicy,
-    ) -> None:
-        self.preflight_calls.append((request, reasoning))
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        raise AssertionError("Messages test provider received a Chat request")
 
-    async def stream_response(
+    def stream_gemini(
+        self,
+        request: GeminiRequest,
+        *,
+        input_tokens: int,
+        request_id: str,
+        response_model: str,
+        reasoning: ReasoningPolicy,
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        raise AssertionError("Messages test provider received a Gemini request")
+
+    def stream_native_messages(
+        self,
+        request: NativeMessagesRequest,
+        *,
+        request_id: str,
+        response_model: str,
+        request_headers: Mapping[str, str] | None = None,
+        reasoning_override: ReasoningPolicy | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        raise AssertionError("Compatibility test provider received a native request")
+
+    async def stream_messages(
         self,
         request: MessagesRequest,
         input_tokens: int = 0,
@@ -42,7 +87,10 @@ class FakeProvider:
         request_id: str | None = None,
         response_model: str | None = None,
         reasoning: ReasoningPolicy,
-    ) -> AsyncIterator[str]:
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
         self._record_stream_call(
             request,
             input_tokens=input_tokens,
@@ -51,13 +99,28 @@ class FakeProvider:
             reasoning=reasoning,
         )
         try:
-            yield "event: message_stop\ndata: {}\n\n"
+            yield StreamOutput(("event: message_stop\ndata: {}\n\n",))
         finally:
             self.stream_close_calls += 1
 
+    async def stream_responses(
+        self,
+        request: OpenAIResponsesRequest,
+        *,
+        input_tokens: int,
+        request_id: str,
+        response_model: str,
+        reasoning: ReasoningPolicy,
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        raise AssertionError("Messages test provider received a Responses request")
+        yield StreamOutput(("",))
+
     def _record_stream_call(
         self,
-        request: MessagesRequest,
+        request: MessagesRequest | OpenAIResponsesRequest,
         *,
         input_tokens: int,
         request_id: str | None,
@@ -73,6 +136,53 @@ class FakeProvider:
                 "reasoning": reasoning,
             }
         )
+
+
+class ResponsesFakeProvider:
+    def __init__(self) -> None:
+        self.stream_calls: list[dict[str, object]] = []
+        self.stream_close_calls = 0
+
+    async def stream_messages(
+        self,
+        request: MessagesRequest,
+        *,
+        input_tokens: int,
+        request_id: str,
+        response_model: str,
+        reasoning: ReasoningPolicy,
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        raise AssertionError("Responses test provider received a Messages request")
+        yield StreamOutput(("",))
+
+    async def stream_responses(
+        self,
+        request: OpenAIResponsesRequest,
+        *,
+        input_tokens: int,
+        request_id: str,
+        response_model: str,
+        reasoning: ReasoningPolicy,
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        self.stream_calls.append(
+            {
+                "request": request,
+                "input_tokens": input_tokens,
+                "request_id": request_id,
+                "response_model": response_model,
+                "reasoning": reasoning,
+            }
+        )
+        try:
+            yield StreamOutput(("event: response.completed\ndata: {}\n\n",))
+        finally:
+            self.stream_close_calls += 1
 
 
 class WaitStep:
@@ -101,15 +211,19 @@ class ControlledProvider(FakeProvider):
         super().__init__()
         self._steps = steps
 
-    async def stream_response(
+    @override
+    async def stream_messages(
         self,
-        request: MessagesRequest,
+        request: MessagesRequest | OpenAIResponsesRequest,
         input_tokens: int = 0,
         *,
         request_id: str | None = None,
         response_model: str | None = None,
         reasoning: ReasoningPolicy,
-    ) -> AsyncIterator[str]:
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
         self._record_stream_call(
             request,
             input_tokens=input_tokens,
@@ -120,7 +234,7 @@ class ControlledProvider(FakeProvider):
         try:
             for step in self._steps:
                 if isinstance(step, str):
-                    yield step
+                    yield StreamOutput((step,))
                 elif isinstance(step, WaitStep):
                     step.started.set()
                     await step.release.wait()
@@ -128,39 +242,48 @@ class ControlledProvider(FakeProvider):
                     await asyncio.sleep(step.seconds)
                 elif isinstance(step, EmptyForever):
                     while True:
-                        yield ""
+                        yield StreamOutput(("",))
                 else:
                     raise step
         finally:
             self.stream_close_calls += 1
 
 
-class FailingPreflightProvider(FakeProvider):
-    def preflight_stream(
+class FailingValidationProvider(FakeProvider):
+    @override
+    def stream_messages(
         self,
         request: MessagesRequest,
+        input_tokens: int = 0,
         *,
         reasoning: ReasoningPolicy,
-    ) -> None:
+        model_info: ProviderModelInfo | None = None,
+        **kwargs: object,
+    ) -> AsyncIterator[StreamOutput]:
         raise ValueError("invalid provider request")
 
 
-class ApplicationErrorPreflightProvider(FakeProvider):
+class ApplicationErrorValidationProvider(FakeProvider):
     def __init__(self, error: InvalidRequestError) -> None:
         super().__init__()
         self._error = error
 
-    def preflight_stream(
+    @override
+    def stream_messages(
         self,
         request: MessagesRequest,
+        input_tokens: int = 0,
         *,
         reasoning: ReasoningPolicy,
-    ) -> None:
+        model_info: ProviderModelInfo | None = None,
+        **kwargs: object,
+    ) -> AsyncIterator[StreamOutput]:
         raise self._error
 
 
 class FailingStreamConstructionProvider(FakeProvider):
-    def stream_response(
+    @override
+    def stream_messages(
         self,
         request: MessagesRequest,
         input_tokens: int = 0,
@@ -168,8 +291,87 @@ class FailingStreamConstructionProvider(FakeProvider):
         request_id: str | None = None,
         response_model: str | None = None,
         reasoning: ReasoningPolicy,
-    ) -> AsyncIterator[str]:
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
         raise RuntimeError("stream construction failed")
+
+
+class ExecutionFailureStreamConstructionProvider(FakeProvider):
+    def __init__(self, failure: ExecutionFailure) -> None:
+        super().__init__()
+        self._failure = failure
+
+    @override
+    def stream_messages(
+        self,
+        request: MessagesRequest,
+        input_tokens: int = 0,
+        *,
+        request_id: str | None = None,
+        response_model: str | None = None,
+        reasoning: ReasoningPolicy,
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        del request, input_tokens, request_id, response_model, reasoning
+        raise self._failure
+
+
+class CloseControlledProvider(FakeProvider):
+    def __init__(
+        self,
+        failure: ExecutionFailure,
+        *,
+        close_wait: WaitStep | None = None,
+        close_error: Exception | None = None,
+    ) -> None:
+        super().__init__()
+        self._failure = failure
+        self._close_wait = close_wait
+        self._close_error = close_error
+        self._read = False
+
+    @override
+    def stream_messages(
+        self,
+        request: MessagesRequest,
+        input_tokens: int = 0,
+        *,
+        request_id: str | None = None,
+        response_model: str | None = None,
+        reasoning: ReasoningPolicy,
+        request_headers: Mapping[str, str] | None = None,
+        model_info: ProviderModelInfo | None = None,
+        continuation: ContinuationSeed | None = None,
+    ) -> AsyncIterator[StreamOutput]:
+        self._record_stream_call(
+            request,
+            input_tokens=input_tokens,
+            request_id=request_id,
+            response_model=response_model,
+            reasoning=reasoning,
+        )
+        return self
+
+    def __aiter__(self) -> AsyncIterator[StreamOutput]:
+        return self
+
+    async def __anext__(self) -> StreamOutput:
+        if self._read:
+            raise StopAsyncIteration
+        self._read = True
+        raise self._failure
+
+    async def aclose(self) -> None:
+        self.stream_close_calls += 1
+        if self._close_wait is not None:
+            self._close_wait.started.set()
+            await self._close_wait.release.wait()
+        if self._close_error is not None:
+            raise self._close_error
 
 
 def _target(provider_id: str, provider_model: str) -> ProviderModelTarget:
@@ -177,6 +379,38 @@ def _target(provider_id: str, provider_model: str) -> ProviderModelTarget:
         provider_id=provider_id,
         provider_model=provider_model,
         provider_model_ref=f"{provider_id}/{provider_model}",
+    )
+
+
+def stream_routed_request(
+    executor: ProviderExecutor,
+    wire: str,
+    request: RoutedChatRequest
+    | RoutedGeminiRequest
+    | RoutedMessagesRequest
+    | RoutedResponsesRequest,
+    *,
+    raw_log_payload: Callable[[], object],
+    request_id: str,
+) -> AsyncIterator[StreamOutput]:
+    if wire == "messages":
+        assert isinstance(request, RoutedMessagesRequest)
+        return executor.stream_messages(
+            request, raw_log_payload=raw_log_payload, request_id=request_id
+        )
+    if wire == "responses":
+        assert isinstance(request, RoutedResponsesRequest)
+        return executor.stream_responses(
+            request, raw_log_payload=raw_log_payload, request_id=request_id
+        )
+    if wire == "gemini":
+        assert isinstance(request, RoutedGeminiRequest)
+        return executor.stream_gemini(
+            request, raw_log_payload=raw_log_payload, request_id=request_id
+        )
+    assert wire == "chat" and isinstance(request, RoutedChatRequest)
+    return executor.stream_chat(
+        request, raw_log_payload=raw_log_payload, request_id=request_id
     )
 
 
@@ -192,7 +426,114 @@ def _routed_request(
         resolved=ResolvedModelRoute(
             original_model="gateway-model",
             primary=_target("provider", "provider-model"),
-            fallbacks=fallbacks,
+            fallbacks=tuple(ProviderModelCandidate(target) for target in fallbacks),
+            reasoning_preference=ReasoningPreference.CLIENT,
+        ),
+        reasoning=ReasoningPolicy.on(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ingress", ["messages", "responses"])
+@pytest.mark.parametrize("unknown_fallback", [False, True])
+async def test_fallback_receives_its_own_cached_capability_in_stream(
+    ingress: str, unknown_fallback: bool
+) -> None:
+    seen = []
+    resolved = set()
+
+    class MetadataProvider(ControlledProvider):
+        @override
+        async def stream_messages(
+            self,
+            request: MessagesRequest | OpenAIResponsesRequest,
+            input_tokens: int = 0,
+            *,
+            request_id: str | None = None,
+            response_model: str | None = None,
+            reasoning: ReasoningPolicy,
+            request_headers: Mapping[str, str] | None = None,
+            model_info: ProviderModelInfo | None = None,
+            continuation: ContinuationSeed | None = None,
+        ) -> AsyncIterator[StreamOutput]:
+            seen.append(("stream", request.model, model_info))
+            async for event in super().stream_messages(
+                request,
+                input_tokens,
+                request_id=request_id,
+                response_model=response_model,
+                reasoning=reasoning,
+                request_headers=request_headers,
+                model_info=model_info,
+                continuation=continuation,
+            ):
+                yield event
+
+        stream_responses = stream_messages
+
+    primary_info = ProviderModelInfo(
+        "provider/provider-model", reasoning_capability=ReasoningCapability.NONE
+    )
+    fallback_info = (
+        ProviderModelInfo(
+            "fallback/fallback-model", reasoning_capability=ReasoningCapability.REQUIRED
+        )
+        if not unknown_fallback
+        else None
+    )
+    primary = MetadataProvider(
+        [ExecutionFailure(FailureKind.UNAVAILABLE, 503, "unavailable", True)]
+    )
+    fallback = MetadataProvider(["verdict"])
+    providers = {"provider": primary, "fallback": fallback}
+
+    async def resolve(name: str, _api_key_number):
+        resolved.add(name)
+        return providers[name]
+
+    def lookup(provider_id: str, model_id: str):
+        assert provider_id in resolved
+        return {
+            "provider/provider-model": primary_info,
+            "fallback/fallback-model": fallback_info,
+        }.get(f"{provider_id}/{model_id}")
+
+    executor = ProviderExecutor(
+        resolve,
+        model_info_lookup=lookup,
+    )
+    route = _routed_request if ingress == "messages" else _routed_responses_request
+    output = [
+        event
+        async for event in stream_routed_request(
+            executor,
+            ingress,
+            route(_target("fallback", "fallback-model")),
+            raw_log_payload=dict,
+            request_id="capability-fallback",
+        )
+    ]
+    assert output == [StreamOutput(("verdict",))]
+    assert seen == [
+        ("stream", "provider-model", primary_info),
+        ("stream", "fallback-model", fallback_info),
+    ]
+
+
+def _routed_responses_request(
+    *fallbacks: ProviderModelTarget,
+) -> RoutedResponsesRequest:
+    request = OpenAIResponsesRequest(
+        model="provider-model",
+        input=[{"role": "user", "content": "hello"}],
+        reasoning={"effort": "high"},
+    )
+    return RoutedResponsesRequest(
+        request=request,
+        resolved=ResolvedModelRoute(
+            original_model="gateway-model",
+            primary=_target("provider", "provider-model"),
+            fallbacks=tuple(ProviderModelCandidate(target) for target in fallbacks),
             reasoning_preference=ReasoningPreference.CLIENT,
         ),
         reasoning=ReasoningPolicy.on(),
@@ -202,44 +543,84 @@ def _routed_request(
 def _executor_stream(
     provider: FakeProvider,
     *,
-    timeout_seconds: float,
     request_id: str,
-) -> AsyncIterator[str]:
+) -> AsyncIterator[StreamOutput]:
+    def resolve_provider(_provider_id: str, _api_key_number: int):
+        return provider
+
     executor = ProviderExecutor(
-        lambda _provider_id: provider,
+        AsyncMock(side_effect=resolve_provider),
         token_counter=lambda _messages, _system, _tools: 17,
-        progress_timeout_seconds=timeout_seconds,
     )
-    return executor.stream(
+    return executor.stream_messages(
         _routed_request(),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id=request_id,
     )
 
 
 @pytest.mark.asyncio
-async def test_executor_uses_structural_provider_port_and_preflights_eagerly() -> None:
+async def test_executor_routes_native_responses_without_messages_conversion() -> None:
+    provider = ResponsesFakeProvider()
+    routed = _routed_responses_request()
+    request = routed.request
+
+    def resolve_provider(_provider_id: str, _api_key_number: int):
+        return provider
+
+    executor = ProviderExecutor(
+        AsyncMock(side_effect=resolve_provider),
+        responses_token_counter=lambda _request: 23,
+    )
+
+    stream = executor.stream_responses(
+        routed,
+        raw_log_payload=lambda: request.model_dump(mode="json"),
+        request_id="req_responses_application",
+    )
+
+    assert provider.stream_calls == []
+    assert [frame async for chunk in stream for frame in chunk.frames] == [
+        "event: response.completed\ndata: {}\n\n"
+    ]
+    assert provider.stream_calls == [
+        {
+            "request": request,
+            "input_tokens": 23,
+            "request_id": "req_responses_application",
+            "response_model": "gateway-model",
+            "reasoning": ReasoningPolicy.on(),
+        }
+    ]
+    assert provider.stream_close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_executor_uses_structural_provider_port_and_defers_stream_startup() -> (
+    None
+):
     provider = FakeProvider()
     routed = _routed_request()
     request = routed.request
+
+    def resolve_provider(_provider_id: str, _api_key_number: int):
+        return provider
+
     executor = ProviderExecutor(
-        lambda _provider_id: provider,
-        progress_timeout_seconds=60.0,
+        AsyncMock(side_effect=resolve_provider),
         token_counter=lambda _messages, _system, _tools: 17,
     )
 
-    stream = executor.stream(
+    stream = executor.stream_messages(
         routed,
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload=request.model_dump(),
+        raw_log_payload=request.model_dump,
         request_id="req_application",
     )
 
-    assert provider.preflight_calls == [(request, ReasoningPolicy.on())]
-    assert [chunk async for chunk in stream] == ["event: message_stop\ndata: {}\n\n"]
+    assert provider.stream_calls == []
+    assert [frame async for chunk in stream for frame in chunk.frames] == [
+        "event: message_stop\ndata: {}\n\n"
+    ]
     assert provider.stream_calls == [
         {
             "request": request,
@@ -271,22 +652,21 @@ async def test_primary_success_never_resolves_fallback() -> None:
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": primary, "fallback": fallback}[provider_id]
 
-    executor = ProviderExecutor(resolve, progress_timeout_seconds=60.0)
-    stream = executor.stream(
+    executor = ProviderExecutor(resolve)
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "fallback-model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_primary_success",
     )
 
-    assert [chunk async for chunk in stream] == ["event: message_stop\ndata: {}\n\n"]
+    assert [frame async for chunk in stream for frame in chunk.frames] == [
+        "event: message_stop\ndata: {}\n\n"
+    ]
     assert resolved_ids == ["provider"]
-    assert fallback.preflight_calls == []
     assert fallback.stream_calls == []
 
 
@@ -298,7 +678,7 @@ async def test_retryable_preframe_failure_selects_fallback_after_closing_primary
     primary = ControlledProvider([_execution_failure("primary overloaded")])
     fallback = ControlledProvider(["fallback-frame"])
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         if provider_id == "fallback":
             assert primary.stream_close_calls == 1
             order.append("fallback-resolved")
@@ -307,30 +687,31 @@ async def test_retryable_preframe_failure_selects_fallback_after_closing_primary
     executor = ProviderExecutor(
         resolve,
         token_counter=lambda _messages, _system, _tools: 17,
-        progress_timeout_seconds=60.0,
         generation_id=7,
     )
     routed = _routed_request(_target("fallback", "fallback-model"))
 
-    with patch("free_claude_code.application.execution.trace_event") as trace_mock:
+    with patch(
+        "free_claude_code.application.model_fallback.traces.trace_event"
+    ) as trace_mock:
         chunks = [
             chunk
-            async for chunk in executor.stream(
+            async for chunk in executor.stream_messages(
                 routed,
-                wire_api="messages",
-                raw_log_label="FULL_PAYLOAD",
-                raw_log_payload={},
+                raw_log_payload=dict,
                 request_id="req_fallback",
             )
         ]
 
-    assert chunks == ["fallback-frame"]
+    assert chunks == [StreamOutput(("fallback-frame",))]
     assert order == ["fallback-resolved"]
     assert primary.stream_close_calls == 1
     assert fallback.stream_close_calls == 1
-    assert fallback.preflight_calls[0][0].model == "fallback-model"
+    fallback_request = fallback.stream_calls[0]["request"]
+    assert isinstance(fallback_request, MessagesRequest)
+    assert fallback_request.model == "fallback-model"
     assert fallback.stream_calls[0] == {
-        "request": fallback.preflight_calls[0][0],
+        "request": fallback_request,
         "input_tokens": 17,
         "request_id": "req_fallback",
         "response_model": "gateway-model",
@@ -350,11 +731,15 @@ async def test_retryable_preframe_failure_selects_fallback_after_closing_primary
         "wire_api": "messages",
         "from_provider_model_ref": "provider/provider-model",
         "to_provider_model_ref": "fallback/fallback-model",
+        "from_api_key_number": 1,
+        "to_api_key_number": 1,
         "candidate_index": 2,
         "candidate_count": 2,
         "failure_kind": "overloaded",
         "status_code": 529,
         "provider_retryable": True,
+        "recovery_action": "restart",
+        "recovery_reason": "no_candidate_output",
         "generation_id": 7,
     }
     selected = next(
@@ -374,15 +759,16 @@ async def test_fallback_chain_preserves_exact_last_failure() -> None:
         "provider": ControlledProvider([first]),
         "second": ControlledProvider([second]),
     }
+
+    def resolve_provider(provider_id: str, _api_key_number: int):
+        return providers[provider_id]
+
     executor = ProviderExecutor(
-        providers.__getitem__,
-        progress_timeout_seconds=60.0,
+        AsyncMock(side_effect=resolve_provider),
     )
-    stream = executor.stream(
+    stream = executor.stream_messages(
         _routed_request(_target("second", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_exhausted",
     )
 
@@ -402,23 +788,23 @@ async def test_multiple_retryable_failures_walk_fallbacks_in_order() -> None:
     }
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return providers[provider_id]
 
-    executor = ProviderExecutor(resolve, progress_timeout_seconds=60.0)
-    stream = executor.stream(
+    executor = ProviderExecutor(resolve)
+    stream = executor.stream_messages(
         _routed_request(
             _target("second", "second-model"),
             _target("third", "third-model"),
         ),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_ordered_fallbacks",
     )
 
-    assert [chunk async for chunk in stream] == ["third-frame"]
+    assert [frame async for chunk in stream for frame in chunk.frames] == [
+        "third-frame"
+    ]
     assert resolved_ids == ["provider", "second", "third"]
     assert all(provider.stream_close_calls == 1 for provider in providers.values())
 
@@ -429,20 +815,18 @@ async def test_empty_primary_completion_does_not_select_fallback() -> None:
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": primary, "fallback": fallback}[provider_id]
 
-    executor = ProviderExecutor(resolve, progress_timeout_seconds=60.0)
-    stream = executor.stream(
+    executor = ProviderExecutor(resolve)
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_empty_primary",
     )
 
-    assert [chunk async for chunk in stream] == []
+    assert [frame async for chunk in stream for frame in chunk.frames] == []
     assert resolved_ids == ["provider"]
     assert primary.stream_close_calls == 1
 
@@ -453,16 +837,14 @@ async def test_unexpected_primary_failure_does_not_select_fallback() -> None:
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": primary, "fallback": fallback}[provider_id]
 
-    executor = ProviderExecutor(resolve, progress_timeout_seconds=60.0)
-    stream = executor.stream(
+    executor = ProviderExecutor(resolve)
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_unexpected_primary",
     )
 
@@ -474,30 +856,133 @@ async def test_unexpected_primary_failure_does_not_select_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_nonretryable_failure_never_resolves_fallback() -> None:
-    primary_failure = _execution_failure("rejected", retryable=False)
-    primary = ControlledProvider([primary_failure])
+async def test_invalid_none_stream_remains_terminal() -> None:
+    primary = FakeProvider()
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": primary, "fallback": fallback}[provider_id]
 
-    executor = ProviderExecutor(resolve, progress_timeout_seconds=60.0)
-    stream = executor.stream(
+    executor = ProviderExecutor(resolve)
+    with patch.object(primary, "stream_messages", return_value=None):
+        stream = executor.stream_messages(
+            _routed_request(_target("fallback", "model")),
+            raw_log_payload=dict,
+            request_id="req_invalid_stream",
+        )
+        with pytest.raises(TypeError):
+            await anext(stream)
+
+    assert resolved_ids == ["provider"]
+    assert fallback.stream_calls == []
+
+
+@pytest.mark.parametrize("failure_kind", tuple(FailureKind))
+@pytest.mark.asyncio
+async def test_nonretryable_provider_failure_selects_fallback_before_first_frame(
+    failure_kind: FailureKind,
+) -> None:
+    primary_failure = ExecutionFailure(
+        kind=failure_kind,
+        status_code=500,
+        message="provider rejected candidate",
+        retryable=False,
+    )
+    primary = ControlledProvider([primary_failure])
+    fallback = ControlledProvider(["fallback-frame"])
+    resolved_ids: list[str] = []
+
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
+        resolved_ids.append(provider_id)
+        return {"provider": primary, "fallback": fallback}[provider_id]
+
+    executor = ProviderExecutor(resolve)
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_rejected",
     )
 
-    with pytest.raises(ExecutionFailure) as exc_info:
-        await anext(stream)
+    with patch(
+        "free_claude_code.application.model_fallback.traces.trace_event"
+    ) as trace_mock:
+        chunks = [chunk async for chunk in stream]
 
-    assert exc_info.value is primary_failure
-    assert resolved_ids == ["provider"]
+    assert chunks == [StreamOutput(("fallback-frame",))]
+    assert resolved_ids == ["provider", "fallback"]
+    fallback_started = next(
+        call.kwargs
+        for call in trace_mock.call_args_list
+        if call.kwargs.get("event") == "free_claude_code.model_fallback.started"
+    )
+    assert fallback_started["failure_kind"] == failure_kind.value
+    assert fallback_started["provider_retryable"] is False
+
+
+@pytest.mark.asyncio
+async def test_primary_canonical_startup_failure_selects_fallback() -> None:
+    primary_failure = ExecutionFailure(
+        kind=FailureKind.CONTEXT_WINDOW_EXCEEDED,
+        status_code=400,
+        message="primary context exceeded",
+        retryable=False,
+    )
+    primary = ExecutionFailureStreamConstructionProvider(primary_failure)
+    fallback = ControlledProvider(["fallback-frame"])
+    providers = {"provider": primary, "fallback": fallback}
+
+    def resolve_provider(provider_id: str, _api_key_number: int):
+        return providers[provider_id]
+
+    executor = ProviderExecutor(
+        AsyncMock(side_effect=resolve_provider),
+    )
+
+    stream = executor.stream_messages(
+        _routed_request(_target("fallback", "fallback-model")),
+        raw_log_payload=dict,
+        request_id="req_startup_fallback",
+    )
+
+    assert [frame async for chunk in stream for frame in chunk.frames] == [
+        "fallback-frame"
+    ]
+    assert primary.stream_calls == []
+    fallback_request = fallback.stream_calls[0]["request"]
+    assert isinstance(fallback_request, MessagesRequest)
+    assert fallback_request.model == "fallback-model"
+
+
+@pytest.mark.asyncio
+async def test_nonretryable_stream_construction_failure_selects_fallback() -> None:
+    primary_failure = ExecutionFailure(
+        kind=FailureKind.PERMISSION,
+        status_code=403,
+        message="provider denied candidate",
+        retryable=False,
+    )
+    primary = ExecutionFailureStreamConstructionProvider(primary_failure)
+    fallback = ControlledProvider(["fallback-frame"])
+    providers = {"provider": primary, "fallback": fallback}
+
+    def resolve_provider(provider_id: str, _api_key_number: int):
+        return providers[provider_id]
+
+    executor = ProviderExecutor(
+        AsyncMock(side_effect=resolve_provider),
+    )
+    stream = executor.stream_messages(
+        _routed_request(_target("fallback", "model")),
+        raw_log_payload=dict,
+        request_id="req_construction_failure",
+    )
+
+    assert [frame async for chunk in stream for frame in chunk.frames] == [
+        "fallback-frame"
+    ]
+    assert fallback.stream_calls[0]["request_id"] == "req_construction_failure"
 
 
 @pytest.mark.asyncio
@@ -507,20 +992,21 @@ async def test_failure_after_first_frame_never_selects_fallback() -> None:
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": primary, "fallback": fallback}[provider_id]
 
-    executor = ProviderExecutor(resolve, progress_timeout_seconds=60.0)
-    stream = executor.stream(
+    executor = ProviderExecutor(resolve)
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_committed",
     )
 
-    assert await anext(stream) == "first-frame"
+    assert await anext(stream) == StreamOutput(("first-frame",))
+    state = current_stream_delivery()
+    assert state is not None
+    state.release_content()
     with pytest.raises(ExecutionFailure) as exc_info:
         await anext(stream)
 
@@ -529,27 +1015,28 @@ async def test_failure_after_first_frame_never_selects_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lazy_fallback_preflight_application_error_stops_unchanged() -> None:
+async def test_lazy_fallback_startup_application_error_stops_unchanged() -> None:
     primary = ControlledProvider([_execution_failure("primary")])
-    preflight_error = InvalidRequestError("fallback is misconfigured")
-    fallback = ApplicationErrorPreflightProvider(preflight_error)
+    startup_error = InvalidRequestError("fallback is misconfigured")
+    fallback = ApplicationErrorValidationProvider(startup_error)
     providers = {"provider": primary, "fallback": fallback}
+
+    def resolve_provider(provider_id: str, _api_key_number: int):
+        return providers[provider_id]
+
     executor = ProviderExecutor(
-        providers.__getitem__,
-        progress_timeout_seconds=60.0,
+        AsyncMock(side_effect=resolve_provider),
     )
-    stream = executor.stream(
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
-        request_id="req_preflight",
+        raw_log_payload=dict,
+        request_id="req_startup",
     )
 
     with pytest.raises(InvalidRequestError) as exc_info:
         await anext(stream)
 
-    assert exc_info.value is preflight_error
+    assert exc_info.value is startup_error
     assert primary.stream_close_calls == 1
     assert fallback.stream_calls == []
 
@@ -557,17 +1044,22 @@ async def test_lazy_fallback_preflight_application_error_stops_unchanged() -> No
 @pytest.mark.asyncio
 async def test_candidate_requests_are_isolated_from_provider_mutation() -> None:
     class MutatingProvider(ControlledProvider):
-        async def stream_response(
+        @override
+        async def stream_messages(
             self,
-            request: MessagesRequest,
+            request: MessagesRequest | OpenAIResponsesRequest,
             input_tokens: int = 0,
             *,
             request_id: str | None = None,
             response_model: str | None = None,
             reasoning: ReasoningPolicy,
-        ) -> AsyncIterator[str]:
+            request_headers: Mapping[str, str] | None = None,
+            model_info: ProviderModelInfo | None = None,
+            continuation: ContinuationSeed | None = None,
+        ) -> AsyncIterator[StreamOutput]:
+            assert isinstance(request, MessagesRequest)
             request.messages[0].content = "mutated"
-            async for chunk in super().stream_response(
+            async for chunk in super().stream_messages(
                 request,
                 input_tokens,
                 request_id=request_id,
@@ -580,18 +1072,19 @@ async def test_candidate_requests_are_isolated_from_provider_mutation() -> None:
     fallback = FakeProvider()
     providers = {"provider": primary, "fallback": fallback}
     routed = _routed_request(_target("fallback", "model"))
+
+    def resolve_provider(provider_id: str, _api_key_number: int):
+        return providers[provider_id]
+
     executor = ProviderExecutor(
-        providers.__getitem__,
-        progress_timeout_seconds=60.0,
+        AsyncMock(side_effect=resolve_provider),
     )
 
     assert [
         chunk
-        async for chunk in executor.stream(
+        async for chunk in executor.stream_messages(
             routed,
-            wire_api="messages",
-            raw_log_label="FULL_PAYLOAD",
-            raw_log_payload={},
+            raw_log_payload=dict,
             request_id="req_isolated",
         )
     ]
@@ -605,20 +1098,21 @@ async def test_candidate_requests_are_isolated_from_provider_mutation() -> None:
 async def test_closing_executor_stream_closes_provider_stream_once() -> None:
     provider = FakeProvider()
     routed = _routed_request()
+
+    def resolve_provider(_provider_id: str, _api_key_number: int):
+        return provider
+
     executor = ProviderExecutor(
-        lambda _provider_id: provider,
-        progress_timeout_seconds=60.0,
+        AsyncMock(side_effect=resolve_provider),
         token_counter=lambda _messages, _system, _tools: 17,
     )
-    stream = executor.stream(
+    stream = executor.stream_messages(
         routed,
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_early_close",
     )
 
-    assert await anext(stream) == "event: message_stop\ndata: {}\n\n"
+    assert await anext(stream) == StreamOutput(("event: message_stop\ndata: {}\n\n",))
     assert isinstance(stream, AsyncCloseable)
     await stream.aclose()
 
@@ -631,21 +1125,18 @@ async def test_stream_construction_failure_remains_deferred_to_iteration() -> No
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": provider, "fallback": fallback}[provider_id]
 
     executor = ProviderExecutor(
         resolve,
-        progress_timeout_seconds=60.0,
         token_counter=lambda _messages, _system, _tools: 17,
     )
 
-    stream = executor.stream(
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_deferred_construction",
     )
 
@@ -655,162 +1146,56 @@ async def test_stream_construction_failure_remains_deferred_to_iteration() -> No
     assert resolved_ids == ["provider"]
 
 
-def test_executor_preflight_failure_stays_before_token_count_and_stream() -> None:
-    provider = FailingPreflightProvider()
+@pytest.mark.asyncio
+async def test_executor_validation_is_deferred_until_iteration() -> None:
+    provider = FailingValidationProvider()
     token_counter = MagicMock(return_value=17)
+
+    def resolve_provider(_provider_id: str, _api_key_number: int):
+        return provider
+
     executor = ProviderExecutor(
-        lambda _provider_id: provider,
-        progress_timeout_seconds=60.0,
+        AsyncMock(side_effect=resolve_provider),
         token_counter=token_counter,
     )
 
+    stream = executor.stream_messages(
+        _routed_request(),
+        raw_log_payload=dict,
+        request_id="req_application",
+    )
+    token_counter.assert_called_once()
     with pytest.raises(ValueError, match="invalid provider request"):
-        executor.stream(
-            _routed_request(),
-            wire_api="messages",
-            raw_log_label="FULL_PAYLOAD",
-            raw_log_payload={},
-            request_id="req_application",
-        )
-
-    token_counter.assert_not_called()
+        await anext(stream)
     assert provider.stream_calls == []
 
 
-@pytest.mark.parametrize(
-    "timeout_seconds",
-    [0.0, -1.0, float("inf"), float("nan")],
-)
-def test_executor_rejects_invalid_progress_timeout(timeout_seconds: float) -> None:
-    with pytest.raises(ValueError, match="finite and positive"):
-        ProviderExecutor(
-            lambda _provider_id: FakeProvider(),
-            progress_timeout_seconds=timeout_seconds,
-        )
-
-
 @pytest.mark.asyncio
-async def test_progress_timeout_before_first_chunk_is_canonical_and_correlated() -> (
-    None
-):
-    provider = ControlledProvider([WaitStep()])
-    request_id = "req_progress_timeout"
-
-    with patch("free_claude_code.application.execution.trace_event") as trace_mock:
-        stream = _executor_stream(
-            provider,
-            timeout_seconds=0.02,
-            request_id=request_id,
-        )
-        with pytest.raises(ExecutionFailure) as exc_info:
-            await anext(stream)
-
-    failure = exc_info.value
-    assert failure.kind == FailureKind.TIMEOUT
-    assert failure.status_code == 504
-    assert failure.retryable is False
-    assert failure.message == (
-        "Provider execution made no progress for 0.02 seconds.\n\n"
-        f"Request ID: {request_id}"
+async def test_cleanup_warning_names_preserved_provider_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    failure = _execution_failure("primary overloaded")
+    provider = CloseControlledProvider(
+        failure,
+        close_error=RuntimeError("close failed"),
     )
-    assert provider.stream_close_calls == 1
-    timeout_traces = [
-        call.kwargs
-        for call in trace_mock.call_args_list
-        if call.kwargs.get("event") == "free_claude_code.provider.progress_timeout"
-    ]
-    assert timeout_traces == [
-        {
-            "stage": "execution",
-            "event": "free_claude_code.provider.progress_timeout",
-            "source": "application",
-            "request_id": request_id,
-            "provider_id": "provider",
-            "timeout_seconds": 0.02,
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_progress_timeout_renews_after_output_without_crossing_yield() -> None:
-    second_wait = WaitStep()
-    third_wait = WaitStep()
-    provider = ControlledProvider(["first", second_wait, "second", third_wait, "third"])
     stream = _executor_stream(
         provider,
-        timeout_seconds=0.02,
-        request_id="req_progress_renewal",
-    )
-
-    assert await anext(stream) == "first"
-    await asyncio.sleep(0.05)
-    second_wait.release.set()
-    assert await anext(stream) == "second"
-
-    with pytest.raises(ExecutionFailure) as exc_info:
-        await anext(stream)
-
-    assert third_wait.started.is_set()
-    assert exc_info.value.kind == FailureKind.TIMEOUT
-    assert provider.stream_close_calls == 1
-
-
-@pytest.mark.asyncio
-async def test_empty_chunks_do_not_renew_provider_progress() -> None:
-    provider = ControlledProvider([EMPTY_FOREVER])
-    stream = _executor_stream(
-        provider,
-        timeout_seconds=0.02,
-        request_id="req_empty_progress",
+        request_id="req_close_failure_trace",
     )
 
     with pytest.raises(ExecutionFailure) as exc_info:
         await anext(stream)
 
-    assert exc_info.value.kind == FailureKind.TIMEOUT
-    assert provider.stream_close_calls == 1
-
-
-@pytest.mark.asyncio
-async def test_fallback_transition_does_not_reset_shared_progress_deadline() -> None:
-    timeout_seconds = 0.2
-    primary = ControlledProvider(
-        [DelayStep(0.06), _execution_failure("primary overloaded")]
-    )
-    fallback_wait = WaitStep()
-    fallback = ControlledProvider([fallback_wait])
-    providers = {"provider": primary, "fallback": fallback}
-    executor = ProviderExecutor(
-        providers.__getitem__,
-        progress_timeout_seconds=timeout_seconds,
-    )
-    stream = executor.stream(
-        _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
-        request_id="req_shared_deadline",
-    )
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-
-    with (
-        patch("free_claude_code.application.execution.trace_event") as trace_mock,
-        pytest.raises(ExecutionFailure) as exc_info,
-    ):
-        await anext(stream)
-
-    elapsed = loop.time() - started
-    assert fallback_wait.started.is_set()
-    assert exc_info.value.kind == FailureKind.TIMEOUT
-    assert elapsed < 0.24
-    assert primary.stream_close_calls == fallback.stream_close_calls == 1
-    timeout_trace = next(
-        call.kwargs
-        for call in trace_mock.call_args_list
-        if call.kwargs.get("event") == "free_claude_code.provider.progress_timeout"
-    )
-    assert timeout_trace["provider_id"] == "fallback"
+    assert exc_info.value is failure
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert record_extra(warnings[0])["event"] == "stream.input.close_failed"
+    assert record_extra(warnings[0])["owner"] == "model_fallback"
+    assert record_extra(warnings[0])["source"] == "application"
+    assert record_extra(warnings[0])["close_exc_type"] == "RuntimeError"
+    assert record_extra(warnings[0])["preserved_exc_type"] == "ExecutionFailure"
+    assert str(require_exception_info(warnings[0].exc_info)[1]) == "close failed"
 
 
 @pytest.mark.asyncio
@@ -818,7 +1203,6 @@ async def test_provider_owned_timeout_is_not_reclassified() -> None:
     provider = ControlledProvider([TimeoutError("provider-owned timeout")])
     stream = _executor_stream(
         provider,
-        timeout_seconds=1.0,
         request_id="req_provider_timeout",
     )
 
@@ -835,19 +1219,16 @@ async def test_cancelling_progress_wait_remains_cancellation() -> None:
     fallback = FakeProvider()
     resolved_ids: list[str] = []
 
-    def resolve(provider_id: str) -> FakeProvider:
+    async def resolve(provider_id: str, _api_key_number: int) -> FakeProvider:
         resolved_ids.append(provider_id)
         return {"provider": provider, "fallback": fallback}[provider_id]
 
     executor = ProviderExecutor(
         resolve,
-        progress_timeout_seconds=1.0,
     )
-    stream = executor.stream(
+    stream = executor.stream_messages(
         _routed_request(_target("fallback", "model")),
-        wire_api="messages",
-        raw_log_label="FULL_PAYLOAD",
-        raw_log_payload={},
+        raw_log_payload=dict,
         request_id="req_cancelled_progress",
     )
     task = asyncio.ensure_future(anext(stream))
@@ -859,3 +1240,62 @@ async def test_cancelling_progress_wait_remains_cancellation() -> None:
 
     assert provider.stream_close_calls == 1
     assert resolved_ids == ["provider"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_fallback_waits_for_provider_cleanup_and_obeys_cancellation(
+    cancel: bool,
+) -> None:
+    close_wait = WaitStep()
+    primary = CloseControlledProvider(
+        _execution_failure("primary overloaded"), close_wait=close_wait
+    )
+    fallback = FakeProvider()
+    resolve = AsyncMock(side_effect=[primary, fallback])
+    stream = ProviderExecutor(resolve).stream_messages(
+        _routed_request(_target("fallback", "model")),
+        raw_log_payload=dict,
+        request_id="cleanup-wait",
+    )
+
+    async def read():
+        return await anext(stream)
+
+    async with asyncio.timeout(2):
+        async with asyncio.TaskGroup() as group:
+            reading = group.create_task(read())
+            await close_wait.started.wait()
+            assert not reading.done()
+            assert resolve.await_count == 1
+            assert fallback.stream_calls == []
+            if cancel:
+                reading.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reading
+                assert resolve.await_count == 1
+            else:
+                close_wait.release.set()
+                assert await reading == StreamOutput(
+                    ("event: message_stop\ndata: {}\n\n",)
+                )
+                assert resolve.await_count == 2
+    assert isinstance(stream, AsyncCloseable)
+    await stream.aclose()
+    assert primary.stream_close_calls == 1
+    assert fallback.stream_close_calls == (0 if cancel else 1)
+
+
+@pytest.mark.asyncio
+async def test_empty_chunks_allow_caller_cancellation() -> None:
+    provider = ControlledProvider([EMPTY_FOREVER])
+    stream = _executor_stream(provider, request_id="empty-stream-cancel")
+    async with asyncio.timeout(2):
+        task = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert provider.stream_calls
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert provider.stream_close_calls == 1

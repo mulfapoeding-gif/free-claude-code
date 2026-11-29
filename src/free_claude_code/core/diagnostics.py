@@ -4,7 +4,8 @@ import json
 import re
 import traceback
 from dataclasses import dataclass
-from typing import Any
+
+from free_claude_code.core.json_types import load_json_value
 
 from .failures import ExecutionFailure
 
@@ -56,6 +57,18 @@ class UpstreamErrorDetail:
     category_hint: str | None = None
     body_truncated: bool = False
 
+    def is_invalid_request(self, *, code: object = None) -> bool:
+        """Recognize HTTP validation failures and explicit streamed equivalents."""
+        if self.status_code is not None:
+            return self.status_code in {400, 422}
+        codes = {
+            "invalid_request_error",
+            "invalid_request",
+            "unsupported_parameter",
+            "unsupported_value",
+        }
+        return self.category_hint in codes or (isinstance(code, str) and code in codes)
+
 
 def redact_sensitive_error_text(text: str) -> str:
     """Redact recognizable credentials while preserving diagnostic context."""
@@ -91,6 +104,12 @@ def attach_upstream_error_body(
     setattr(exc, _UPSTREAM_BODY_TRUNCATED_ATTR, truncated)
 
 
+def attached_upstream_error_body(exc: BaseException) -> bytes | str | None:
+    """Return a bounded streamed body previously attached by the transport."""
+    body = getattr(exc, _UPSTREAM_BODY_ATTR, None)
+    return body if isinstance(body, bytes | str) else None
+
+
 def exception_cause_types(exc: BaseException) -> tuple[str, ...]:
     """Return exception cause type names without logging their contents."""
     return tuple(type(cause).__name__ for cause in _exception_causes(exc))
@@ -103,7 +122,7 @@ def redacted_exception_traceback(exc: BaseException) -> str:
 
 def extract_upstream_error_detail(exc: Exception) -> UpstreamErrorDetail:
     """Extract bounded, redacted body, exception, and cause-chain details."""
-    raw_body = getattr(exc, _UPSTREAM_BODY_ATTR, None)
+    raw_body = attached_upstream_error_body(exc)
     body_truncated = bool(getattr(exc, _UPSTREAM_BODY_TRUNCATED_ATTR, False))
     if raw_body is None:
         raw_body = getattr(exc, "body", None)
@@ -122,11 +141,11 @@ def extract_upstream_error_detail(exc: Exception) -> UpstreamErrorDetail:
         exception_text, _ = _cap_text_bytes(exception_text)
 
     return UpstreamErrorDetail(
-        status_code=_status_code_from_exception(exc),
+        status_code=reported_http_status(exc),
         body_text=body_text,
         exception_text=exception_text,
         cause_chain_text=_exception_cause_chain_text(exc),
-        category_hint=_category_hint_from_body(raw_body, body_text),
+        category_hint=_category_hint_from_body(raw_body),
         body_truncated=body_truncated,
     )
 
@@ -162,7 +181,7 @@ def format_execution_failure_message(
     else:
         lines = [f"Upstream provider {upstream_name} returned an error."]
 
-    lines.append(f"Category: {detail.category_hint or failure.kind.value}")
+    lines.append(f"Category: {failure.kind.value}")
     if stable_message and stable_message != lines[0]:
         lines.append(f"Mapped message: {stable_message}")
     lines.extend(("", "Upstream error:"))
@@ -182,7 +201,8 @@ def _body_truncation_line_needed(detail: UpstreamErrorDetail) -> bool:
     )
 
 
-def _status_code_from_exception(exc: Exception) -> int | None:
+def reported_http_status(exc: BaseException) -> int | None:
+    """Return the HTTP status an exception or its attached response reports."""
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return status
@@ -191,21 +211,23 @@ def _status_code_from_exception(exc: Exception) -> int | None:
     return response_status if isinstance(response_status, int) else None
 
 
-def _body_from_response(exc: Exception) -> Any:
-    response = getattr(exc, "response", None)
+def _body_from_response(exc: Exception) -> object:
+    response: object = getattr(exc, "response", None)
     if response is None:
         return None
     try:
-        return response.json()
+        decode: object = getattr(response, "json", None)
+        if callable(decode):
+            return decode()
     except Exception:
         pass
     try:
-        return response.text
+        return getattr(response, "text", None)
     except Exception:
         return None
 
 
-def _normalize_body_text(body: Any) -> str | None:
+def _normalize_body_text(body: object) -> str | None:
     if body is None:
         return None
     if isinstance(body, bytes):
@@ -221,7 +243,7 @@ def _normalize_body_text(body: Any) -> str | None:
     if not stripped:
         return None
     try:
-        parsed = json.loads(stripped)
+        parsed = load_json_value(stripped)
     except ValueError:
         return stripped
     return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
@@ -267,13 +289,13 @@ def _exception_cause_chain_text(exc: BaseException) -> str | None:
     return text
 
 
-def _category_hint_from_body(body: Any, body_text: str | None) -> str | None:
+def _category_hint_from_body(body: object) -> str | None:
     parsed = body
     if isinstance(parsed, bytes):
         parsed = parsed.decode("utf-8", errors="replace")
     if isinstance(parsed, str):
         try:
-            parsed = json.loads(parsed)
+            parsed = load_json_value(parsed)
         except ValueError:
             parsed = None
     if isinstance(parsed, dict):
@@ -287,12 +309,6 @@ def _category_hint_from_body(body: Any, body_text: str | None) -> str | None:
             value = parsed.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
-    if (
-        body_text
-        and "model" in body_text.lower()
-        and "unsupported" in body_text.lower()
-    ):
-        return "upstream_model_error"
     return None
 
 

@@ -2,13 +2,14 @@
 
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2
 import pytest
 from openai import AsyncOpenAI
 
 from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.config.provider_catalog import CHUTES_DEFAULT_BASE
 from free_claude_code.core.anthropic.models import MessagesRequest
+from free_claude_code.core.model_capabilities import ModelInputModality
 from free_claude_code.core.reasoning import ReasoningPolicy
 from free_claude_code.providers.model_listing import ModelListResponseError
 from free_claude_code.providers.openai_chat import OpenAIChatProvider
@@ -20,6 +21,7 @@ from tests.providers.support import (
     profiled_provider,
     reasoning_for,
 )
+from tests.wire_payload import array_payload, object_payload
 
 _MODEL = "Qwen/Qwen3-32B-TEE"
 
@@ -31,8 +33,6 @@ def chutes_provider() -> OpenAIChatProvider:
         make_provider_config(
             api_key="test-chutes-key",
             base_url=CHUTES_DEFAULT_BASE,
-            rate_limit=10,
-            rate_window=60,
         ),
         admission=immediate_admission(provider_name="chutes"),
     )
@@ -65,14 +65,14 @@ def test_preserves_upstream_reasoning_default(
         }
     )
 
-    body = chutes_provider._build_request_body(request, reasoning=reasoning)
+    body = chutes_provider._chat._build_request_body(request, reasoning=reasoning)
 
     assert "reasoning_effort" not in body
     assert "reasoning" not in body
     assert "extra_body" not in body
 
 
-def test_does_not_replay_reasoning_but_preserves_tool_history(
+def test_keeps_reasoning_separate_and_preserves_tool_history(
     chutes_provider: OpenAIChatProvider,
 ) -> None:
     request = MessagesRequest.model_validate(
@@ -107,17 +107,20 @@ def test_does_not_replay_reasoning_but_preserves_tool_history(
         }
     )
 
-    body = chutes_provider._build_request_body(
+    body = chutes_provider._chat._build_request_body(
         request,
         reasoning=reasoning_for(request),
     )
 
-    assistant = body["messages"][1]
-    assert assistant["content"] == "I will inspect it."
-    assert assistant["tool_calls"][0]["id"] == "toolu_1"
-    assert "reasoning_content" not in assistant
-    assert "reasoning" not in assistant
-    assert body["messages"][2] == {
+    assistant = array_payload(body["messages"])[1]
+    assert object_payload(assistant)["content"] == "I will inspect it."
+    assert (
+        object_payload(array_payload(object_payload(assistant)["tool_calls"])[0])["id"]
+        == "toolu_1"
+    )
+    assert object_payload(assistant)["reasoning_content"] == "Read it first."
+    assert "reasoning" not in object_payload(assistant)
+    assert array_payload(body["messages"])[2] == {
         "role": "tool",
         "tool_call_id": "toolu_1",
         "content": "print('hello')",
@@ -126,35 +129,49 @@ def test_does_not_replay_reasoning_but_preserves_tool_history(
 
 @pytest.mark.asyncio
 async def test_lists_only_semantically_agent_capable_models(
+    monkeypatch: pytest.MonkeyPatch,
     chutes_provider: OpenAIChatProvider,
 ) -> None:
-    chutes_provider._client.get = AsyncMock(
-        return_value={
-            "data": [
-                _catalog_model(),
-                _catalog_model(
-                    "plain-agent",
-                    supported_features=("tools",),
-                ),
-                _catalog_model(
-                    "image-generator",
-                    output_modalities=("image",),
-                ),
-                _catalog_model(
-                    "chat-without-tools",
-                    supported_features=("reasoning",),
-                ),
-                {"id": "legacy-without-capability-metadata"},
-            ]
-        }
+    monkeypatch.setattr(
+        chutes_provider._client,
+        "get",
+        AsyncMock(
+            return_value={
+                "data": [
+                    _catalog_model(input_modalities=("text", "image")),
+                    _catalog_model(
+                        "plain-agent",
+                        supported_features=("tools",),
+                    ),
+                    _catalog_model(
+                        "image-generator",
+                        output_modalities=("image",),
+                    ),
+                    _catalog_model(
+                        "chat-without-tools",
+                        supported_features=("reasoning",),
+                    ),
+                    {"id": "legacy-without-capability-metadata"},
+                ]
+            }
+        ),
     )
 
     model_infos = await chutes_provider.list_model_infos()
 
     assert model_infos == frozenset(
         {
-            ProviderModelInfo(_MODEL, supports_thinking=True),
-            ProviderModelInfo("plain-agent"),
+            ProviderModelInfo(
+                _MODEL,
+                supports_thinking=True,
+                input_modalities=frozenset(
+                    {ModelInputModality.TEXT, ModelInputModality.IMAGE}
+                ),
+            ),
+            ProviderModelInfo(
+                "plain-agent",
+                input_modalities=frozenset({ModelInputModality.TEXT}),
+            ),
         }
     )
 
@@ -181,11 +198,14 @@ async def test_lists_only_semantically_agent_capable_models(
 )
 @pytest.mark.asyncio
 async def test_rejects_malformed_or_unusable_catalog_atomically(
+    monkeypatch: pytest.MonkeyPatch,
     chutes_provider: OpenAIChatProvider,
     item: dict[str, object],
     message: str,
 ) -> None:
-    chutes_provider._client.get = AsyncMock(return_value={"data": [item]})
+    monkeypatch.setattr(
+        chutes_provider._client, "get", AsyncMock(return_value={"data": [item]})
+    )
 
     with pytest.raises(ModelListResponseError, match=message):
         await chutes_provider.list_model_infos()
@@ -197,20 +217,25 @@ async def test_rejects_malformed_or_unusable_catalog_atomically(
 )
 @pytest.mark.asyncio
 async def test_incomplete_record_cannot_bypass_later_metadata_validation(
+    monkeypatch: pytest.MonkeyPatch,
     chutes_provider: OpenAIChatProvider,
     supported_features: object,
 ) -> None:
-    chutes_provider._client.get = AsyncMock(
-        return_value={
-            "data": [
-                _catalog_model(),
-                {
-                    "id": "incomplete-malformed-model",
-                    "output_modalities": ["text"],
-                    "supported_features": supported_features,
-                },
-            ]
-        }
+    monkeypatch.setattr(
+        chutes_provider._client,
+        "get",
+        AsyncMock(
+            return_value={
+                "data": [
+                    _catalog_model(),
+                    {
+                        "id": "incomplete-malformed-model",
+                        "output_modalities": ["text"],
+                        "supported_features": supported_features,
+                    },
+                ]
+            }
+        ),
     )
 
     with pytest.raises(
@@ -224,25 +249,33 @@ async def test_incomplete_record_cannot_bypass_later_metadata_validation(
 async def test_model_catalog_uses_documented_url_and_bearer_auth(
     chutes_provider: OpenAIChatProvider,
 ) -> None:
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx.Response(200, json={"data": [_catalog_model()]})
+        return httpx2.Response(200, json={"data": [_catalog_model()]})
 
     await chutes_provider._client.close()
     chutes_provider._client = AsyncOpenAI(
         api_key="wire-chutes-key",
         base_url=CHUTES_DEFAULT_BASE,
         max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
     try:
         model_infos = await chutes_provider.list_model_infos()
     finally:
         await chutes_provider.cleanup()
 
-    assert model_infos == frozenset({ProviderModelInfo(_MODEL, supports_thinking=True)})
+    assert model_infos == frozenset(
+        {
+            ProviderModelInfo(
+                _MODEL,
+                supports_thinking=True,
+                input_modalities=frozenset({ModelInputModality.TEXT}),
+            )
+        }
+    )
     assert len(requests) == 1
     assert str(requests[0].url) == "https://llm.chutes.ai/v1/models"
     assert requests[0].headers["authorization"] == "Bearer wire-chutes-key"

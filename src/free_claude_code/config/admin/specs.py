@@ -9,6 +9,7 @@ from free_claude_code.config.settings import Settings
 type FieldType = Literal[
     "text",
     "secret",
+    "api_key_list",
     "number",
     "boolean",
     "model",
@@ -46,6 +47,7 @@ class ConfigFieldSpec:
     section_id: str
     field_type: FieldType = "text"
     settings_attr: str | None = None
+    provider_ids: tuple[str, ...] = ()
     options: tuple[str | ConfigOptionSpec, ...] = ()
     secret: bool = False
     advanced: bool = False
@@ -58,10 +60,10 @@ class ConfigFieldSpec:
 
         if self.settings_attr is None:
             return None
-        value = Settings.model_fields[self.settings_attr].get_default(
+        value: object = Settings.model_fields[self.settings_attr].get_default(
             call_default_factory=True
         )
-        if value is None:
+        if value is None or self.field_type == "api_key_list":
             return None
         if isinstance(value, bool):
             return "true" if value else "false"

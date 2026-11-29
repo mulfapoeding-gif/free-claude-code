@@ -24,6 +24,7 @@ from tests.providers.support import (
     profiled_provider,
     reasoning_for,
 )
+from tests.wire_payload import array_payload, object_payload
 
 _MODEL = "Qwen/Qwen3-32B"
 _CATALOG_URL = "https://api.siliconflow.com/v1/models?sub_type=chat"
@@ -45,8 +46,6 @@ def siliconflow_provider() -> OpenAIChatProvider:
         make_provider_config(
             api_key="test-siliconflow-key",
             base_url=SILICONFLOW_DEFAULT_BASE,
-            rate_limit=10,
-            rate_window=60,
         ),
         admission=immediate_admission(provider_name="siliconflow"),
     )
@@ -93,22 +92,30 @@ def test_build_request_body_preserves_common_chat_tools_and_images(
         ],
     )
 
-    body = siliconflow_provider._build_request_body(
+    body = siliconflow_provider._chat._build_request_body(
         request,
         reasoning=ReasoningPolicy.provider_default(),
     )
 
     assert body["model"] == _MODEL
     assert body["max_tokens"] == ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS
-    assert body["messages"][0] == {"role": "system", "content": "Be concise."}
-    assert body["messages"][1]["content"] == [
+    assert array_payload(body["messages"])[0] == {
+        "role": "system",
+        "content": "Be concise.",
+    }
+    assert object_payload(array_payload(body["messages"])[1])["content"] == [
         {"type": "text", "text": "Inspect this image."},
         {
             "type": "image_url",
             "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
         },
     ]
-    assert body["tools"][0]["function"]["name"] == "inspect_image"
+    assert (
+        object_payload(object_payload(array_payload(body["tools"])[0])["function"])[
+            "name"
+        ]
+        == "inspect_image"
+    )
     assert "extra_body" not in body
 
 
@@ -126,7 +133,9 @@ def test_build_request_body_omits_model_specific_thinking_controls(
     siliconflow_provider: OpenAIChatProvider,
     reasoning: ReasoningPolicy,
 ) -> None:
-    body = siliconflow_provider._build_request_body(_request(), reasoning=reasoning)
+    body = siliconflow_provider._chat._build_request_body(
+        _request(), reasoning=reasoning
+    )
 
     assert "extra_body" not in body
 
@@ -136,7 +145,7 @@ def test_build_request_body_preserves_unrelated_extra_body(
 ) -> None:
     request = _request(extra_body={"min_p": 0.05})
 
-    body = siliconflow_provider._build_request_body(
+    body = siliconflow_provider._chat._build_request_body(
         request,
         reasoning=ReasoningPolicy.on(effort=ReasoningEffort.HIGH),
     )
@@ -154,7 +163,7 @@ def test_build_request_body_rejects_caller_thinking_override(
     request = _request(extra_body={field: "caller-owned"})
 
     with pytest.raises(InvalidRequestError, match="must not override reasoning"):
-        siliconflow_provider._build_request_body(request, reasoning=REASONING_ON)
+        siliconflow_provider._chat._build_request_body(request, reasoning=REASONING_ON)
 
 
 def test_build_request_body_replays_reasoning_content_verbatim(
@@ -174,12 +183,12 @@ def test_build_request_body_replays_reasoning_content_verbatim(
         ]
     )
 
-    body = siliconflow_provider._build_request_body(
+    body = siliconflow_provider._chat._build_request_body(
         request,
         reasoning=reasoning_for(request),
     )
 
-    assert body["messages"][1] == {
+    assert array_payload(body["messages"])[1] == {
         "role": "assistant",
         "content": "Calling it.",
         "reasoning_content": "Need the tool.",
@@ -194,16 +203,16 @@ def test_build_request_body_replays_reasoning_content_verbatim(
 
 @pytest.mark.asyncio
 async def test_model_catalog_uses_chat_query(
+    monkeypatch: pytest.MonkeyPatch,
     siliconflow_provider: OpenAIChatProvider,
 ) -> None:
-    siliconflow_provider._client.get = AsyncMock(
-        return_value={"data": [{"id": _MODEL}]}
-    )
+    mock_get = AsyncMock(return_value={"data": [{"id": _MODEL}]})
+    monkeypatch.setattr(siliconflow_provider._client, "get", mock_get)
 
     model_infos = await siliconflow_provider.list_model_infos()
 
     assert model_infos == frozenset({ProviderModelInfo(_MODEL)})
-    siliconflow_provider._client.get.assert_awaited_once_with(
+    mock_get.assert_awaited_once_with(
         "/models",
         cast_to=object,
         options={"params": {"sub_type": "chat"}},
@@ -225,7 +234,7 @@ async def test_model_catalog_uses_documented_endpoint_query_and_auth() -> None:
         return AsyncOpenAI(*args, **kwargs)
 
     with patch(
-        "free_claude_code.providers.openai_chat.provider.AsyncOpenAI",
+        "free_claude_code.providers.openai_chat.client.AsyncOpenAI",
         side_effect=build_client,
     ):
         provider = profiled_provider(
@@ -233,8 +242,6 @@ async def test_model_catalog_uses_documented_endpoint_query_and_auth() -> None:
             make_provider_config(
                 api_key="wire-siliconflow-key",
                 base_url=SILICONFLOW_DEFAULT_BASE,
-                rate_limit=10,
-                rate_window=60,
             ),
             admission=immediate_admission(provider_name="siliconflow"),
         )
@@ -259,11 +266,14 @@ async def test_model_catalog_uses_documented_endpoint_query_and_auth() -> None:
     ],
 )
 async def test_rejects_malformed_or_empty_catalog_atomically(
+    monkeypatch: pytest.MonkeyPatch,
     siliconflow_provider: OpenAIChatProvider,
     payload: object,
     message: str,
 ) -> None:
-    siliconflow_provider._client.get = AsyncMock(return_value=payload)
+    monkeypatch.setattr(
+        siliconflow_provider._client, "get", AsyncMock(return_value=payload)
+    )
 
     with pytest.raises(ModelListResponseError, match=message):
         await siliconflow_provider.list_model_infos()
@@ -271,6 +281,7 @@ async def test_rejects_malformed_or_empty_catalog_atomically(
 
 @pytest.mark.asyncio
 async def test_model_catalog_uses_shared_retry_admission(
+    monkeypatch: pytest.MonkeyPatch,
     siliconflow_provider: OpenAIChatProvider,
 ) -> None:
     request = httpx.Request("GET", _CATALOG_URL)
@@ -280,11 +291,12 @@ async def test_model_catalog_uses_shared_retry_admission(
         request=request,
         response=response,
     )
-    siliconflow_provider._client.get = AsyncMock(
+    mock_get_next = AsyncMock(
         side_effect=[rate_limit_error, {"data": [{"id": _MODEL}]}]
     )
+    monkeypatch.setattr(siliconflow_provider._client, "get", mock_get_next)
 
     model_infos = await siliconflow_provider.list_model_infos()
 
     assert model_infos == frozenset({ProviderModelInfo(_MODEL)})
-    assert siliconflow_provider._client.get.await_count == 2
+    assert mock_get_next.await_count == 2
